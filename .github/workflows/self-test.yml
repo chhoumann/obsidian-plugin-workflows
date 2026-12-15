@@ -42,7 +42,7 @@ jobs:
                   cache: pnpm
 
             - name: Install
-              run: pnpm install --frozen-lockfile
+              run: pnpm install --frozen-lockfile --ignore-scripts
 
             - name: Test
               run: npm test
@@ -66,7 +66,7 @@ jobs:
 
                   TOOLKIT_PNPM="$(node -p "require('./.release-toolkit/package.json').packageManager.split('@')[1]")"
                   grep -q "using pnpm v$TOOLKIT_PNPM" "$RUNNER_TEMP/toolkit-install.log"
-                  test -f .release-toolkit/node_modules/@semantic-release/commit-analyzer/package.json
+                  test -f .release-toolkit/node_modules/conventional-commits-parser/package.json
                   test ! -e .release-toolkit/node_modules/handlebars
 
     lint-workflows:

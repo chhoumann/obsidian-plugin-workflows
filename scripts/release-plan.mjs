@@ -3,8 +3,11 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
-import { analyzeCommits } from "@semantic-release/commit-analyzer";
-import { generateNotes } from "@semantic-release/release-notes-generator";
+import angular from "conventional-changelog-angular";
+import { writeChangelogString } from "conventional-changelog-writer";
+import { filterRevertedCommitsSync } from "conventional-commits-filter";
+import { CommitParser } from "conventional-commits-parser";
+import micromatch from "micromatch";
 import {
 	assertReleaseVersion,
 	resolveReleaseConfig,
@@ -14,9 +17,83 @@ import {
 /** @type {Array<{ type: string; scope?: string; release: "patch" }>} */
 export const DEFAULT_RELEASE_RULES = [{ scope: "deps", type: "build", release: "patch" }];
 
-const RELEASE_TYPES = new Set(["major", "minor", "patch"]);
 const RELEASE_RULE_RELEASES = new Set([false, "major", "minor", "patch"]);
-const silentLogger = { error() {}, log() {}, success() {}, warn() {} };
+const preset = angular();
+
+// A caller's rules replace the deps policy. Unmatched commits still use these
+// v5 defaults, including the fields the parser accepts as commit metadata.
+const BUILTIN_RULES = [
+	{ breaking: true, release: "major" },
+	{ tag: "Breaking", release: "major" },
+	{ type: "@(feat|FEAT)", release: "minor" },
+	{ tag: "@(FEATURE|Update|New)", release: "minor" },
+	{ type: "@(fix|FIX|perf)", release: "patch" },
+	{ revert: true, release: "patch" },
+	{ component: "@(perf|deps)", release: "patch" },
+	{ tag: "@(BUGFIX|SECURITY|Fix)", release: "patch" },
+	{ emoji: ":@(racehorse|bug|penguin|apple|checkered_flag):", release: "patch" },
+];
+
+function parsedCommits(commits, options) {
+	const parser = new CommitParser({ ...preset.parser, ...options });
+	return filterRevertedCommitsSync(
+		commits.filter(({ message }) => message).map((commit) => ({
+			...commit,
+			...parser.parse(commit.message),
+		})),
+	);
+}
+
+function matchRules(commit, rules) {
+	let result;
+	for (const { breaking, revert, release, ...fields } of rules) {
+		if (breaking && !commit.notes.length) continue;
+		if (revert && !commit.revert) continue;
+		const matches = Object.entries(fields).every(([key, pattern]) => {
+			const value = commit[key];
+			return typeof value === "string" && typeof pattern === "string"
+				? micromatch.isMatch(value, pattern)
+				: value === pattern;
+		});
+		if (!matches) continue;
+		// In v5 false clears an earlier match, a later rule can replace it,
+		// and major ends evaluation for this commit.
+		if (release === "major") return release;
+		if (!result || release === false || release === "minor") result = release;
+	}
+	return result;
+}
+
+function analyzeCommits(commits, rules) {
+	let result;
+	for (const commit of parsedCommits(commits)) {
+		const release = matchRules(commit, rules) ?? matchRules(commit, BUILTIN_RULES);
+		if (release === "major") return release;
+		if (release && (!result || release === "minor")) result = release;
+	}
+	return result;
+}
+
+function generateNotes(commits, url, previousTag, version, date) {
+	// Normalize Git's scp-style remotes as well as HTTPS, git+https and SSH.
+	const remote = url.replace(/\.git$/i, "").replace(/^([^/]+?):(?!\/\/)/, "ssh://$1/");
+	const { protocol, hostname, port, pathname } = new URL(remote);
+	const webPort = port && !protocol.includes("ssh") ? `:${port}` : "";
+	const host = `${protocol.endsWith("http:") ? "http" : "https"}://${hostname}${webPort}`;
+	const [, owner, repository] = /^\/([^/]+)\/(.+)$/.exec(pathname) ?? [];
+	// Only the notes parser recognizes gh- references. They can otherwise
+	// change which lines are part of the body matched by a release rule.
+	return writeChangelogString(
+		parsedCommits(commits, { issuePrefixes: ["#", "gh-"] }),
+		{
+			host, owner, repository, version, previousTag, currentTag: version,
+			linkCompare: Boolean(previousTag),
+			commit: "commit",
+			issue: "issues",
+		},
+		{ ...preset.writer, finalizeContext: (context) => ({ ...context, date }) },
+	);
+}
 
 /** @param {unknown} value @returns {Array<Record<string, unknown>>} */
 function assertReleaseRules(value) {
@@ -180,7 +257,6 @@ function commitsSince(cwd, fromTag) {
  * @typedef {{
  *   cwd: string;
  *   packageManager?: string;
- *   analyzer?: typeof analyzeCommits;
  *   expectedVersion?: string;
  *   notesGenerator?: typeof generateNotes;
  *   releaseRules?: Array<Record<string, unknown>>;
@@ -209,17 +285,12 @@ export async function calculateReleasePlan(options) {
 		);
 	}
 	const previousVersion = lastTag ?? "0.0.0";
-	const lastReleaseSha = lastTag ? git(cwd, ["rev-parse", `${lastTag}^{commit}`]) : "";
 	const commits = commitsSince(cwd, lastTag);
 	const releaseRules =
 		options.releaseRules === undefined
 			? DEFAULT_RELEASE_RULES
 			: assertReleaseRules(options.releaseRules);
-	const analyzer = options.analyzer ?? analyzeCommits;
-	const releaseType = await analyzer(
-		{ releaseRules },
-		{ commits, cwd, logger: silentLogger },
-	);
+	const releaseType = analyzeCommits(commits, releaseRules);
 
 	if (!releaseType) {
 		return {
@@ -230,39 +301,13 @@ export async function calculateReleasePlan(options) {
 			schemaVersion: 1,
 		};
 	}
-	if (!RELEASE_TYPES.has(releaseType)) {
-		throw new Error(`Unsupported release type from commit analyzer: ${releaseType}`);
-	}
 	const version = incrementVersion(previousVersion, releaseType);
 	const releaseDate = git(cwd, ["show", "-s", "--format=%cI", "HEAD"]).slice(0, 10);
 	if (!/^\d{4}-\d{2}-\d{2}$/.test(releaseDate)) {
 		throw new Error("Unable to determine a stable release date from HEAD.");
 	}
 	const notesGenerator = options.notesGenerator ?? generateNotes;
-	const generatedNotes = await notesGenerator(
-		{
-			writerOpts: {
-				finalizeContext: (context) => ({ ...context, date: releaseDate }),
-			},
-		},
-		{
-			commits,
-			cwd,
-			lastRelease: {
-				gitHead: lastReleaseSha,
-				gitTag: lastTag ?? "",
-				version: lastTag ?? "",
-			},
-			logger: silentLogger,
-			nextRelease: {
-				gitHead: baseSha,
-				gitTag: version,
-				type: releaseType,
-				version,
-			},
-			options: { repositoryUrl: repositoryUrl(cwd) },
-		},
-	);
+	const generatedNotes = await notesGenerator(commits, repositoryUrl(cwd), lastTag, version, releaseDate);
 	if (typeof generatedNotes !== "string") {
 		throw new Error("Release notes generator did not return text.");
 	}
