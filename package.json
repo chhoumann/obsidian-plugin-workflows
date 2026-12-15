@@ -9,8 +9,11 @@
 	},
 	"license": "MIT",
 	"devDependencies": {
-		"@semantic-release/commit-analyzer": "13.0.1",
-		"@semantic-release/release-notes-generator": "14.1.1"
+		"conventional-changelog-angular": "8.3.1",
+		"conventional-changelog-writer": "8.4.0",
+		"conventional-commits-filter": "5.0.0",
+		"conventional-commits-parser": "6.4.0",
+		"micromatch": "4.0.8"
 	},
-	"packageManager": "pnpm@10.34.7"
+	"packageManager": "pnpm@12.28.0"
 }

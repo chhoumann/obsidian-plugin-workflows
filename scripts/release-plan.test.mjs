@@ -74,13 +74,13 @@ async function releaseRepository(packageManager) {
 	return root;
 }
 
-function commit(cwd, message) {
+function commit(cwd, message, date = "2024-03-04T12:00:00Z") {
 	execFileSync("git", ["commit", "--allow-empty", "-m", message], {
 		cwd,
 		env: {
 			...process.env,
 			GIT_AUTHOR_DATE: "2024-03-04T12:00:00Z",
-			GIT_COMMITTER_DATE: "2024-03-04T12:00:00Z",
+			GIT_COMMITTER_DATE: date,
 		},
 	});
 }
@@ -265,5 +265,133 @@ describe("release plan", () => {
 			() => parseReleasePolicy('[{ "release": "patch" }]'),
 			/index 0 needs at least one matcher field/,
 		);
+	});
+});
+
+describe("v5 release policy", () => {
+	const skip = { type: "feat", release: false };
+	const patch = { type: "feat", release: "patch" };
+	const major = { scope: "api", release: "major" };
+	const cases = [
+		["empty policy keeps deps", "build(deps): bump", "", "patch"],
+		["empty list drops deps", "build(deps): bump", [], false],
+		["empty list keeps feat", "feat: add", [], "minor"],
+		["empty list keeps perf", "perf: tune", [], "patch"],
+		["uppercase fix", "FIX: retry", [], "patch"],
+		["uppercase feature", "FEAT: add", [], "minor"],
+		["bang alone", "feat!: replace", [], false],
+		["hyphenated footer", "feat: replace\n\nBREAKING-CHANGE: migrate", [], "minor"],
+		["breaking footer", "fix: replace\n\nBREAKING CHANGE: migrate", [], "major"],
+		["custom beats breaking", "feat: replace\n\nBREAKING CHANGE: migrate", [patch], "patch"],
+		["false after patch", "feat: add", [patch, skip], false],
+		["patch after false", "feat: add", [skip, patch], "patch"],
+		["major short-circuits", "feat(api): add", [major, skip], "major"],
+		["highest rule wins", "feat(api): add", [patch, major], "major"],
+		["star misses null scope", "feat: add", [{ scope: "*", release: false }], "minor"],
+		["negation misses null type", "plain", [{ type: "!ci", release: "patch" }], false],
+		["star matches literal scope", "feat(*): add", [{ scope: "*", release: false }], false],
+		["glob fields combine", "feat(ui): add", [
+			{ type: "f*", scope: "@(ui|api)", subject: "a?d", release: "patch" },
+		], "patch"],
+		["glob excludes path separator", "feat(a/b): add", [{ scope: "*", release: false }], "minor"],
+		["globstar includes paths", "feat(a/b): add", [{ scope: "**", release: false }], false],
+		["breaking only", "docs: change\n\nBREAKING CHANGE: stop", [{ breaking: true, release: false }], false],
+		["false flags impose no condition", "fix: change\n\nBREAKING CHANGE: stop", [
+			{ breaking: false, revert: false, release: "minor" },
+		], "minor"],
+		["unpaired revert", 'Revert "fix: hi"\n\nThis reverts commit abcdef0.', [], "patch"],
+		["revert rule", 'Revert "fix: hi"\n\nThis reverts commit abcdef0.', [{ revert: true, release: false }], false],
+	];
+	for (const [label, message, policy, expected] of cases) {
+		it(label, async () => {
+			const root = await releaseRepository("npm");
+			commit(root, message);
+			const releaseRules = parseReleasePolicy(policy === "" ? "" : JSON.stringify(policy));
+			const plan = await calculateReleasePlan({ cwd: root, releaseRules });
+			assert.equal(plan.release && plan.releaseType, expected);
+		});
+	}
+
+	it("removes paired reverts from the bump and notes, but keeps suppressed fixes in notes", async () => {
+		const root = await releaseRepository("npm");
+		await fs.writeFile(path.join(root, "main.js"), "feature");
+		git(root, ["add", "main.js"]);
+		commit(root, "feat: add");
+		git(root, ["revert", "--no-edit", "HEAD"]);
+		assert.equal((await calculateReleasePlan({ cwd: root })).release, false);
+		commit(root, "build(deps): update");
+		commit(root, "fix: retry");
+		const hash = git(root, ["rev-parse", "HEAD"]);
+		const plan = await calculateReleasePlan({
+			cwd: root,
+			releaseRules: [...DEFAULT_RELEASE_RULES, { type: "fix", release: false }],
+		});
+		const repo = "https://github.com/chhoumann/PodNotes";
+		assert.equal(plan.notes,
+			`## [2.17.4](${repo}/compare/2.17.3...2.17.4) (2024-03-04)\n\n\n` +
+			`### Bug Fixes\n\n* retry ([${hash.slice(0, 7)}](${repo}/commit/${hash}))\n`);
+	});
+});
+
+describe("v5 Markdown bytes", () => {
+	for (const url of [
+		"https://github.com/chhoumann/PodNotes.git",
+		"git+https://github.com/chhoumann/PodNotes",
+		"git@github.com:chhoumann/PodNotes.git",
+		"ssh://git@github.com:2222/chhoumann/PodNotes.git",
+	]) {
+		it(`renders sorted sections, links and final LF for ${url}`, async () => {
+			const root = await releaseRepository("npm");
+			const file = path.join(root, "package.json");
+			const pkg = JSON.parse(await fs.readFile(file));
+			await fs.writeFile(file, JSON.stringify({ ...pkg, repository: url }));
+			const repo = "https://github.com/chhoumann/PodNotes";
+			function entry(message) {
+				commit(root, message);
+				const hash = git(root, ["rev-parse", "HEAD"]);
+				return `([${hash.slice(0, 7)}](${repo}/commit/${hash}))`;
+			}
+			const fix = entry("fix(a): retry\n\nCloses #1, gh-2");
+			const add = entry("feat(a): add\n\nBREAKING CHANGE: migrate");
+			const play = entry("feat(z): play #42 for @alice");
+			const plan = await calculateReleasePlan({ cwd: root });
+			assert.equal(plan.notes, `# [3.0.0](${repo}/compare/2.17.3...3.0.0) (2024-03-04)
+
+
+### Bug Fixes
+
+* **a:** retry ${fix}, closes [#1](${repo}/issues/1) [#2](${repo}/issues/2)
+
+
+### Features
+
+* **a:** add ${add}
+* **z:** play [#42](${repo}/issues/42) for [@alice](https://github.com/alice) ${play}
+
+
+### BREAKING CHANGES
+
+* **a:** migrate
+`);
+		});
+	}
+
+	it("takes each HEAD committer's local date at prepare and merge, then replays exactly", async () => {
+		const root = await releaseRepository("npm");
+		commit(root, "build(deps): update", "2024-03-05T00:15:00+02:00");
+		const header = "## [2.17.4](https://github.com/chhoumann/PodNotes/compare/2.17.3...2.17.4)";
+		assert.equal((await calculateReleasePlan({ cwd: root })).notes, `${header} (2024-03-05)\n`);
+		await writeSynchronizedVersion(root, "npm", "2.17.4");
+		git(root, ["add", ...versionFiles("npm")]);
+		commit(root, "release(version): Release 2.17.4", "2024-03-07T23:15:00-03:00");
+		const options = { cwd: root, expectedVersion: "2.17.4" };
+		const merged = await calculateReleasePlan(options);
+		assert.equal(merged.notes, `${header} (2024-03-07)\n`);
+		git(root, ["tag", "2.17.4"]);
+		assert.deepEqual(await calculateReleasePlan(options), merged);
+		assert.throws(() => execFileSync(process.execPath, [
+			"scripts/release-plan.mjs", "--cwd", root, "--expected-version", "2.17.4",
+			"--release-policy", "[]",
+		], { stdio: "pipe" }), /Release plan version is none, expected 2.17.4/);
 	});
 });

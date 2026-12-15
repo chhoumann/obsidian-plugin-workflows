@@ -86,19 +86,21 @@ jobs:
               env:
                   PACKAGE_MANAGER: ${{ inputs.package-manager }}
               run: |
-                  if [ "$PACKAGE_MANAGER" = "npm" ]; then
-                      npm ci
-                  else
-                      pnpm install --frozen-lockfile
-                  fi
+                  case "$PACKAGE_MANAGER" in
+                      npm) npm ci ;;
+                      pnpm) pnpm install --frozen-lockfile ;;
+                      *) echo "Expected npm or pnpm" >&2; exit 1 ;;
+                  esac
             - name: Run tests
               env:
                   PACKAGE_MANAGER: ${{ inputs.package-manager }}
                   TEST_COMMAND: ${{ inputs.test-command }}
               run: |
-                  CMD="${TEST_COMMAND:-$PACKAGE_MANAGER run test}"
-                  echo "Running: $CMD"
-                  eval "$CMD"
+                  if [ -n "$TEST_COMMAND" ]; then
+                      bash -eo pipefail -c -- "$TEST_COMMAND"
+                  else
+                      "$PACKAGE_MANAGER" run test
+                  fi
 
     build-lint:
         name: Build + Lint
@@ -125,33 +127,32 @@ jobs:
               env:
                   PACKAGE_MANAGER: ${{ inputs.package-manager }}
               run: |
-                  if [ "$PACKAGE_MANAGER" = "npm" ]; then
-                      npm ci
-                  else
-                      pnpm install --frozen-lockfile
-                  fi
+                  case "$PACKAGE_MANAGER" in
+                      npm) npm ci ;;
+                      pnpm) pnpm install --frozen-lockfile ;;
+                      *) echo "Expected npm or pnpm" >&2; exit 1 ;;
+                  esac
             - name: Build
               env:
                   PACKAGE_MANAGER: ${{ inputs.package-manager }}
                   BUILD_COMMAND: ${{ inputs.build-command }}
               run: |
-                  CMD="${BUILD_COMMAND:-$PACKAGE_MANAGER run build}"
-                  echo "Running: $CMD"
-                  eval "$CMD"
+                  if [ -n "$BUILD_COMMAND" ]; then
+                      bash -eo pipefail -c -- "$BUILD_COMMAND"
+                  else
+                      "$PACKAGE_MANAGER" run build
+                  fi
             - name: Lint
               if: inputs.lint-command != ''
               env:
                   LINT_COMMAND: ${{ inputs.lint-command }}
-              run: |
-                  echo "Running: $LINT_COMMAND"
-                  eval "$LINT_COMMAND"
+              run: bash -eo pipefail -c -- "$LINT_COMMAND"
             - name: Additional checks
               if: inputs.check-commands != ''
               env:
                   CHECK_COMMANDS: ${{ inputs.check-commands }}
               run: |
-                  printf '%s\n' "$CHECK_COMMANDS" | while IFS= read -r cmd; do
+                  while IFS= read -r cmd; do
                       [ -z "$cmd" ] && continue
-                      echo "Running: $cmd"
-                      eval "$cmd"
-                  done
+                      bash -eo pipefail -c -- "$cmd" </dev/null
+                  done <<< "$CHECK_COMMANDS"

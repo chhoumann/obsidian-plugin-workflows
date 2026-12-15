@@ -39,7 +39,7 @@ on:
                 required: false
                 default: npm
             release-policy:
-                description: "JSON list of semantic-release releaseRules deciding which commits cut a release. Empty uses the toolkit default."
+                description: "JSON list of v5 release rules deciding which commits cut a release. Empty uses the toolkit default."
                 type: string
                 required: false
                 default: ""
@@ -250,7 +250,7 @@ jobs:
                     --package-manager "$PACKAGE_MANAGER" \
                     "${POLICY_ARGS[@]}" \
                     --output "$PLAN" \
-                    --notes-output "$NOTES"
+                    --notes-output "$NOTES" > /dev/null
                   test "$(jq -r '.baseSha' "$PLAN")" = "$TARGET_SHA"
                   RELEASE="$(jq -r '.release' "$PLAN")"
                   echo "release=$RELEASE" >> "$GITHUB_OUTPUT"
@@ -281,9 +281,6 @@ jobs:
                   echo "artifact-name=$ARTIFACT_NAME" >> "$GITHUB_OUTPUT"
                   echo "version=$VERSION" >> "$GITHUB_OUTPUT"
                   echo "Planned release $VERSION from $TARGET_SHA."
-                  echo "::group::Release notes"
-                  cat "$NOTES"
-                  echo "::endgroup::"
 
             - name: Upload version-file plan
               if: steps.plan.outputs.release == 'true'
@@ -329,9 +326,7 @@ jobs:
         needs: plan
         if: needs.plan.outputs.release == 'true' && inputs.dry-run == false
         runs-on: ubuntu-latest
-        permissions:
-            contents: write
-            pull-requests: write
+        permissions: {}
         steps:
             - name: Harden Runner
               uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0

@@ -10,42 +10,14 @@ share one canonical source instead of drifting.
 Syncs `manifest.json` and `versions.json` with the released version. Place it at
 the repo root.
 
-- Reads the target version from `process.argv[2]` (passed by
-  `@semantic-release/exec`), falling back to `npm_package_version` for manual
-  `npm version` / `pnpm version` runs.
+- Reads the target version from `process.argv[2]` or `npm_package_version`.
 - Writes `manifest.version = <target>` and records
   `versions[<target>] = manifest.minAppVersion`, so Obsidian can select the
   newest plugin build compatible with a given app version.
 - Tab-indented output matches Obsidian's own manifest formatting, keeping diffs
   clean.
 
-Referenced from the release config as
-`node version-bump.mjs ${nextRelease.version}`.
-
-## `semantic-release.jsonc`
-
-The canonical semantic-release plugin chain. It is a **template**, not a
-workflow: the actual release *pipeline* stays per-repo (quickadd uses app-token +
-provenance, podnotes uses a machine-PR pipeline), but the plugin chain that
-turns Conventional Commits into an Obsidian release is shared.
-
-To adopt: strip the comments and paste the object into the `"release"` key of
-`package.json` (or save as `.releaserc.json`). Key choices are documented inline;
-the load-bearing ones:
-
-- `tagFormat: "${version}"` - bare version tag (`0.1.2`), which is what
-  Obsidian's community-plugin releaser expects (no `v` prefix).
-- `commit-analyzer` `chore -> patch` rule - housekeeping/dependency commits still
-  cut a patch release.
-- `@semantic-release/npm` with `npmPublish: false` - distributed as GitHub
-  release assets, never to the npm registry.
-- `@semantic-release/exec` `prepareCmd` - runs `version-bump.mjs`.
-- `@semantic-release/git` assets - commits `package.json`, the lockfile,
-  `manifest.json`, `versions.json` back with a `release(version): ...` message.
-  Set the lockfile to `pnpm-lock.yaml` or `package-lock.json` to match your repo.
-- `@semantic-release/github` assets - uploads `main.js`, `manifest.json`, and
-  `styles.css` to the release. Drop `styles.css` if the plugin ships no
-  stylesheet.
+The shared pipeline updates these files itself. Use this script only for manual bumps.
 
 ## `dependabot.yml`
 
@@ -71,8 +43,10 @@ CI and quality:
 - `dependency-review.yml` - `pull_request`, no path filters.
 - `pr-title.yml` - `pull_request_target` (required for fork-PR title access).
 
-Release pipeline (worked for podnotes; see the repo root README's
-[Release pipeline](../README.md#release-pipeline) section):
+The [release pipeline](../README.md#release-pipeline) examples follow PodNotes.
+Its CI workflow is named `Test`. Set `workflow_run.workflows` to `["CI"]` if you
+use the CI stub above. PodNotes ships `styles.css` and runs `npm run docs:build` for
+documentation. Adjust the asset list and commands for your plugin.
 
 - `release-prepare.yml` - `workflow_run` (CI completed) that opens/refreshes the
   standing release PR, plus a `workflow_dispatch` escape hatch for manual and
