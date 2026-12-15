@@ -38,7 +38,7 @@ on:
                 required: false
                 default: npm
             release-policy:
-                description: "JSON list of semantic-release releaseRules deciding which commits cut a release. Must match the prepare stage. Empty uses the toolkit default."
+                description: "JSON list of v5 release rules deciding which commits cut a release. Must match the prepare stage. Empty uses the toolkit default."
                 type: string
                 required: false
                 default: ""
@@ -164,6 +164,9 @@ jobs:
                         throw new Error(`plugin-name must match [a-z0-9-]+: ${plugin}`);
                       }
                       const defaultBranch = process.env.DEFAULT_BRANCH;
+                      if (!['npm', 'pnpm'].includes(process.env.PACKAGE_MANAGER)) {
+                        throw new Error('Expected npm or pnpm.');
+                      }
                       const hasLock = process.env.PACKAGE_MANAGER === 'npm';
                       const botLogin = `${process.env.BOT_APP_SLUG}[bot]`;
                       const expectedFiles = hasLock
@@ -365,17 +368,8 @@ jobs:
                     --version "$VERSION" \
                     --package-manager "$PACKAGE_MANAGER"
 
-            - name: Install dependencies
-              env:
-                  PACKAGE_MANAGER: ${{ inputs.package-manager }}
-              run: |
-                  if [ "$PACKAGE_MANAGER" = "npm" ]; then
-                      npm ci
-                  else
-                      pnpm install --frozen-lockfile
-                  fi
-
             - name: Recompute release plan and notes
+              id: plan
               env:
                   VERSION: ${{ needs.resolve.outputs.version }}
                   PACKAGE_MANAGER: ${{ inputs.package-manager }}
@@ -391,8 +385,9 @@ jobs:
                     "${POLICY_ARGS[@]}" \
                     --expected-version "$VERSION" \
                     --notes-output "$RUNNER_TEMP/release-notes.md" \
-                    --output "$RUNNER_TEMP/release-plan.json"
+                    --output "$RUNNER_TEMP/release-plan.json" > /dev/null
                   test -s "$RUNNER_TEMP/release-notes.md"
+                  echo "notes-sha256=$(sha256sum "$RUNNER_TEMP/release-notes.md" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
             - name: Validate previous-tag history
               env:
@@ -413,14 +408,26 @@ jobs:
                     --base-root "$RUNNER_TEMP/release-base" \
                     --package-manager "$PACKAGE_MANAGER"
 
+            - name: Install dependencies
+              env:
+                  PACKAGE_MANAGER: ${{ inputs.package-manager }}
+              run: |
+                  case "$PACKAGE_MANAGER" in
+                      npm) npm ci ;;
+                      pnpm) pnpm install --frozen-lockfile ;;
+                      *) echo "Expected npm or pnpm" >&2; exit 1 ;;
+                  esac
+
             - name: Build release assets
               env:
                   PACKAGE_MANAGER: ${{ inputs.package-manager }}
                   BUILD_COMMAND: ${{ inputs.build-command }}
               run: |
-                  CMD="${BUILD_COMMAND:-$PACKAGE_MANAGER run build}"
-                  echo "Running: $CMD"
-                  eval "$CMD"
+                  if [ -n "$BUILD_COMMAND" ]; then
+                      bash -eo pipefail -c -- "$BUILD_COMMAND"
+                  else
+                      "$PACKAGE_MANAGER" run build
+                  fi
 
             - name: Set up Python for documentation
               if: inputs.setup-python
@@ -439,11 +446,10 @@ jobs:
               env:
                   VERIFY_COMMANDS: ${{ inputs.verify-commands }}
               run: |
-                  printf '%s\n' "$VERIFY_COMMANDS" | while IFS= read -r cmd; do
+                  while IFS= read -r cmd; do
                       [ -z "$cmd" ] && continue
-                      echo "Running: $cmd"
-                      eval "$cmd"
-                  done
+                      bash -eo pipefail -c -- "$cmd" </dev/null
+                  done <<< "$VERIFY_COMMANDS"
 
             - name: Revalidate clean release tree
               env:
@@ -459,7 +465,9 @@ jobs:
                     --package-manager "$PACKAGE_MANAGER"
 
             - name: Assemble verified release payload
+              shell: bash
               env:
+                  NOTES_SHA256: ${{ steps.plan.outputs.notes-sha256 }}
                   BASE_SHA: ${{ needs.resolve.outputs.base-sha }}
                   PR_NUMBER: ${{ needs.resolve.outputs.pr-number }}
                   RELEASE_SHA: ${{ needs.resolve.outputs.release-sha }}
@@ -468,17 +476,21 @@ jobs:
               run: |
                   PAYLOAD="$RUNNER_TEMP/release-payload"
                   mkdir "$PAYLOAD"
-                  echo "$RELEASE_ASSETS" | jq -r '.[]' | while IFS= read -r ASSET; do
-                      [ -z "$ASSET" ] && continue
-                      cp "$ASSET" "$PAYLOAD/"
-                  done
-                  cp "$RUNNER_TEMP/release-notes.md" "$PAYLOAD/release-notes.md"
-                  ASSET_CSV="$(echo "$RELEASE_ASSETS" | jq -r 'join(",")')"
+                  NOTES="$RUNNER_TEMP/release-notes.md"
+                  test -f "$NOTES"
+                  test ! -L "$NOTES"
+                  # Hash regular files at the source. Attestation rechecks the copied bytes.
+                  ASSET_CSV="$(jq -er 'join(",")' <<< "$RELEASE_ASSETS")"
                   node .release-toolkit/scripts/release-contract.mjs manifest \
-                    --root "$PAYLOAD" \
+                    --root . \
                     --artifacts "$ASSET_CSV" \
                     --output "$PAYLOAD/release-assets.json" \
                     --assets "$ASSET_CSV"
+                  jq -r '.artifacts[].name' "$PAYLOAD/release-assets.json" | while IFS= read -r ASSET; do
+                      cp -P -- "$ASSET" "$PAYLOAD/"
+                  done
+                  cp -P -- "$NOTES" "$PAYLOAD/release-notes.md"
+                  test "$(sha256sum "$PAYLOAD/release-notes.md" | cut -d' ' -f1)" = "$NOTES_SHA256"
                   node --input-type=module - <<'NODE'
                   import fs from 'node:fs';
                   import path from 'node:path';
@@ -731,6 +743,7 @@ jobs:
                   path: release-payload
 
             - name: Verify GitHub attestations
+              shell: bash
               env:
                   EXPECTED_SOURCE_SHA: ${{ needs.resolve.outputs.source-sha }}
                   GH_TOKEN: ${{ github.token }}
@@ -738,6 +751,7 @@ jobs:
                   RELEASE_ASSETS: ${{ inputs.release-assets }}
                   SIGNER_REPOSITORY: ${{ job.workflow_repository }}
                   SIGNER_PATH: ${{ job.workflow_file_path }}
+                  SIGNER_DIGEST: ${{ job.workflow_sha }}
               run: |
                   SIGNER_WORKFLOW="github.com/${SIGNER_REPOSITORY}/${SIGNER_PATH}"
                   echo "$RELEASE_ASSETS" | jq -r '.[]' | while IFS= read -r ASSET; do
@@ -745,6 +759,7 @@ jobs:
                       gh attestation verify "release-payload/$ASSET" \
                         --repo "$GITHUB_REPOSITORY" \
                         --signer-workflow "$SIGNER_WORKFLOW" \
+                        --signer-digest "$SIGNER_DIGEST" \
                         --source-ref "$SOURCE_REF" \
                         --source-digest "$EXPECTED_SOURCE_SHA" \
                         --deny-self-hosted-runners
@@ -1088,8 +1103,6 @@ jobs:
         runs-on: ubuntu-latest
         permissions: {}
         env:
-            SLACK_WEBHOOK: ${{ secrets.slack-webhook }}
-            DISCORD_WEBHOOK: ${{ secrets.discord-webhook }}
             VERSION: ${{ needs.resolve.outputs.version }}
             DISPLAY_NAME: ${{ inputs.notify-name || inputs.plugin-name }}
         steps:
@@ -1099,13 +1112,17 @@ jobs:
                   egress-policy: audit
 
             - name: Notify Slack
-              if: env.SLACK_WEBHOOK != ''
+              env:
+                  SLACK_WEBHOOK: ${{ secrets.slack-webhook }}
               run: |
+                  [ -n "$SLACK_WEBHOOK" ] || exit 0
                   payload="$(jq -n --arg text "Version ${VERSION} of ${DISPLAY_NAME} has been released." '{attachments: [{color: "good", fallback: $text, title: "New Release", text: $text}]}')"
                   curl -fsSL -X POST -H "Content-Type: application/json" -d "$payload" "$SLACK_WEBHOOK"
 
             - name: Notify Discord
-              if: env.DISCORD_WEBHOOK != ''
+              env:
+                  DISCORD_WEBHOOK: ${{ secrets.discord-webhook }}
               run: |
+                  [ -n "$DISCORD_WEBHOOK" ] || exit 0
                   payload="$(jq -n --arg content "New release: version ${VERSION} of ${DISPLAY_NAME} has been published." '{content: $content}')"
                   curl -fsSL -X POST -H "Content-Type: application/json" -d "$payload" "$DISCORD_WEBHOOK"

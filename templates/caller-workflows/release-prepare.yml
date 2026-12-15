@@ -14,8 +14,8 @@ name: Prepare release
 
 on:
     workflow_run: # zizmor: ignore[dangerous-triggers] gated to push runs on the default branch head
-        # Must match the name: of your CI workflow (the shared ci.yml is "CI").
-        workflows: ["CI"]
+        # Match your caller workflow name. PodNotes uses "Test", the CI stub uses "CI".
+        workflows: ["Test"]
         types: [completed]
     workflow_dispatch:
         inputs:
@@ -44,6 +44,8 @@ jobs:
             (github.event.workflow_run.conclusion == 'success' &&
              github.event.workflow_run.event == 'push' &&
              github.event.workflow_run.head_branch == 'master')
+        # The pinned v5.0.0 reusable requests both writes. Reduce to contents: read
+        # when updating to a pin that uses the App token alone for writes.
         permissions:
             contents: write
             pull-requests: write

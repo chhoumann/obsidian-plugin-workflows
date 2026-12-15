@@ -83,20 +83,14 @@ must create the recovery branch and dispatch release from the *protected*
 default-branch context (contents+actions write) - separate from the build/publish
 privileges. Keeping them apart preserves least privilege per stage.
 
-## The scripts move here
+## Release toolkit
 
-`release-plan.mjs` and `release-contract.mjs` (plus tests) move into `scripts/`.
-The reusable workflows check out **this** repo at a pinned `workflows-ref` into a
-side directory, `pnpm install` its `@semantic-release/commit-analyzer` +
-`@semantic-release/release-notes-generator` dev deps, and run the scripts with
-`--cwd` pointed at the consumer checkout. Consequence: the prepare stage no longer
-installs the *consumer's* dependencies at all - the commit analyzer and notes
-generator resolve from this repo's `node_modules`, and the script only reads the
-consumer's git history and version files. The consumer's package manager is only
-exercised in the release **build** job (install + build + test).
-
-Tests are ported to `node:test` + `node:assert` (zero extra dependencies; this
-repo previously had no JS toolchain) and run with `pnpm test` (`node --test`).
+Prepare and build check out the reusable workflow's own commit into
+`.release-toolkit` and install the locked toolkit with lifecycle scripts
+disabled. The planner uses the conventional commits parser and revert filter,
+the Angular preset and changelog writer, and micromatch for policy rules.
+Prepare reads the caller's version files and Git history. Build validates
+the plan and previous tag before installing the caller's dependencies.
 
 ## Parameterization (the variable surface)
 
@@ -122,10 +116,8 @@ Genuinely per-repo values become `workflow_call` inputs. The load-bearing ones:
   validate and release check `pull.user.login` against it.
 - **client-id** (var) + **release-app-private-key** (secret) - mint the App token in
   prepare for PR/commit authorship.
-- **workflows-ref / workflows-repository** - the pin + repo for the scripts
-  checkout; `workflows-ref` is kept in sync with the `uses: ...@<ref>` pin.
 - release build knobs: **build-command**, **verify-commands** (multiline),
-  **setup-python** + **python-version** + **docs-requirements** (podnotes docs).
+  **setup-python** + **python-version** + **docs-requirements** (optional Python documentation builds).
 - **slack-webhook / discord-webhook** (optional secrets) - opt-in notify job.
 
 ## App token authorship (the key generalization)

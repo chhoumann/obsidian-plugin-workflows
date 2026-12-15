@@ -2,7 +2,7 @@ name: PR Title
 
 # Reusable Conventional-Commit PR title validation for Obsidian plugin repos.
 #
-# Releases are driven by semantic-release from the squash-merge commit, which is
+# The release planner reads the squash-merge commit, which is
 # the PR title. Validating it as a Conventional Commit means a bad title can't
 # produce a wrong (or missing) release.
 #

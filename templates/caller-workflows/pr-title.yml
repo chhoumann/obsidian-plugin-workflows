@@ -6,7 +6,7 @@ name: PR Title
 # MUST be pull_request_target: it runs the base branch's workflow definition, so
 # a PR cannot edit away its own title check. The reusable workflow never checks
 # out PR head code, so this is safe. The validated title becomes the
-# squash-merge commit, which drives the semantic-release version.
+# squash-merge commit, which drives the release version.
 on:
     pull_request_target: # zizmor: ignore[dangerous-triggers] reads only the title; no checkout
         types: [opened, edited, synchronize, reopened]

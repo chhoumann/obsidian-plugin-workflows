@@ -2,9 +2,8 @@ import { readFileSync, writeFileSync } from "fs";
 
 // Keeps manifest.json and versions.json in sync with the released version.
 //
-// semantic-release passes the version explicitly via @semantic-release/exec
-// (`node version-bump.mjs ${nextRelease.version}`). The npm_package_version
-// fallback covers any manual `npm version` / `pnpm version` invocation.
+// Pass the version explicitly or use the environment from a manual
+// npm version or pnpm version invocation.
 const targetVersion = process.argv[2] ?? process.env.npm_package_version;
 
 if (!targetVersion) {

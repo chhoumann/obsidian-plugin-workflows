@@ -68,8 +68,10 @@ package-manager setup with dependency caching, and a frozen-lockfile install
 | `lint-command` | string | `""` (skipped) | Optional lint step after build. |
 | `check-commands` | string | `""` (skipped) | Optional extra checks, one command per line (Svelte check, format check, type check). |
 
-Command defaults that reference `package-manager` are resolved at runtime because
-`workflow_call` input defaults cannot reference other inputs.
+Default commands run package scripts directly. Supply only trusted shell code
+for overrides in CI and release builds. Each additional check or verification
+line runs in its own Bash process with `-eo pipefail`. Shell state such as
+working directories and variables does not carry over between lines.
 
 **No path filters on the caller.** Test and Build + Lint are meant to be required
 status checks. A required check gated behind a path filter never runs on a
@@ -114,7 +116,7 @@ Example caller: [`templates/caller-workflows/dependency-review.yml`](./templates
 Validates the PR title as a Conventional Commit header
 (`<type>[(scope)][!]: <subject>`) in a few lines of shell, reading the live
 title with a read-only token. The title becomes the squash-merge commit,
-which drives the semantic-release version - so a bad title can't produce a wrong
+which drives the release version - so a bad title can't produce a wrong
 or missing release.
 
 | Input | Type | Default | Purpose |
@@ -191,17 +193,23 @@ adds: `pr-number`, `release-merger-login` (empty = repo owner), and
 `python-version` / `docs-requirements`, `notify-name`, and the optional
 `slack-webhook` / `discord-webhook` secrets.
 
-**`release-policy`** is the commit-to-release classification: a JSON list of
-semantic-release `releaseRules` (e.g.
-`[{"scope":"deps","type":"build","release":"patch"}]`) applied on top of the
-standard conventional-commit rules (`feat` -> minor, `fix`/`perf` -> patch,
-breaking -> major). Pin it explicitly in both the `release-prepare.yml` and
-`release.yml` stubs, with the same value, so a toolkit ref bump can never change
-which commits cut a release; an empty value falls back to the toolkit default
-(kept for compatibility). The policy only decides the version bump - notes and
-the release diff are policy-independent - so a prepare/release mismatch either
-produces the identical release or fails closed on the release stage's
-expected-version recompute.
+**`release-policy`** accepts a JSON array of v5 rules. An empty input defaults
+to `[{"scope":"deps","type":"build","release":"patch"}]`. Use `[]` to drop that
+rule. Unmatched commits still follow the built-in rules, including `feat` for
+minor, `fix` and `perf` for patch, and a `BREAKING CHANGE:` footer for major.
+The Angular preset does not infer a breaking change from `feat!:` or
+`BREAKING-CHANGE:`.
+
+String matchers use micromatch globs. A matching `release: false` suppresses
+the built-in bump for that commit. It clears an earlier patch or minor match
+and a later matching rule can override it. A major match ends evaluation for
+that commit. The largest bump across commits wins. Rules determine the bump
+independently of the Markdown sections.
+
+Pin the same policy in both `release-prepare.yml` and `release.yml`. Release
+recomputes the plan and stops if the expected version differs. Notes use the
+committer date of the checked-out HEAD, so preparation and merge may show
+different dates. Replaying the same release commit preserves its date.
 
 ### Security model - what each forensic check defends against
 
@@ -229,8 +237,8 @@ otherwise. The layered checks:
   so a failed or re-run release recovers to the same commit; deleted only after a
   verified publish.
 - **Attestation + post-publish verification** - `actions/attest` signs the
-  assets; publish runs `gh attestation verify` against the exact source digest, then
-  downloads every remote asset and re-hashes it. Blocks tampered or swapped assets.
+  assets. Publish verifies the source ref and digest, signer workflow path and
+  reusable workflow SHA, then downloads and re-hashes every remote asset.
 
 The version-file semantics themselves (synchronized versions, floor rules
 including the pending `minAppVersion` raise, append-only history) live only in
@@ -325,8 +333,10 @@ workflow state.
    (`release-prepare.yml`, `release-trigger.yml`, `release.yml`) into
    `.github/workflows/`. Set `plugin-name` (lowercase, `[a-z0-9-]+`),
    `package-manager`, `release-policy`, `default-branch`, `node-version`,
-   `release-bot-app-slug`, `release-assets` (add `styles.css` if the plugin
-   ships one), and `verify-commands` to match the repo's scripts.
+   `release-bot-app-slug`, `release-assets` (remove `styles.css` for plugins
+   without it), and `verify-commands` to match the repo's scripts. Match
+   `workflow_run.workflows` to the caller's CI workflow name (`Test` for
+   PodNotes, `CI` for the shared CI stub).
    - **One pin:** the `uses: ...@<sha>` ref selects this repo's version for the
      workflow AND its toolkit scripts (checked out from the reusable workflow's
      own commit), so Dependabot SHA bumps are always self-consistent.
@@ -345,23 +355,8 @@ workflow state.
 
 ## Pinned action versions
 
-Every third-party action is SHA-pinned with a version comment. This repo's
-Dependabot config keeps them fresh and holds back releases younger than 7 days:
-
-| Action | Version | SHA |
-| --- | --- | --- |
-| `step-security/harden-runner` | v2.22.1 | `ccd8616d44fd3846e67624a50d5aad6d37bf2d25` |
-| `actions/checkout` | v7.0.1 | `3d3c42e5aac5ba805825da76410c181273ba90b1` |
-| `pnpm/action-setup` | v6.1.0 | `ea17c68df8912ef543352723c149a84f56e3d413` |
-| `actions/setup-node` | v7.1.0 | `949feb2413d6458794dcd2491c4babbbce0c15c1` |
-| `github/codeql-action/*` | v4.39.0 | `6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee` |
-| `actions/dependency-review-action` | v5.0.0 | `a1d282b36b6f3519aa1f3fc636f609c47dddb294` |
-| `actions/github-script` | v9.0.0 | `3a2844b7e9c422d3c10d287c895573f7108da1b3` |
-| `actions/create-github-app-token` | v3.3.0 | `64ab729a6294000f5aa4a4bc0b73d1f32bc45510` |
-| `actions/upload-artifact` | v7.0.2 | `cf430e030ddbb5b0abf93d22962f4752f3646cd9` |
-| `actions/download-artifact` | v8.0.2 | `9000827ccba6bdab643e8b6fd33ac0654aef8333` |
-| `actions/attest` | v4.2.2 | `1e69f48acb82d1966a394da916b4c1698aa569d6` |
-| `actions/setup-python` | v7.0.0 | `5fda3b95a4ea91299a34e894583c3862153e4b97` |
+The [workflow files](./.github/workflows) contain the exact action SHAs and
+version comments. [Dependabot](./.github/dependabot.yml) updates the pins.
 
 Add this repo's `github-actions` ecosystem to each consumer's Dependabot so the
 SHA pins on this repo's workflows get bumped like any other action.
@@ -373,8 +368,6 @@ per-file guide in [`templates/README.md`](./templates/README.md):
 
 - `version-bump.mjs` - syncs `manifest.json` + `versions.json` for a manual
   `npm version` / `pnpm version` bump (the shared pipeline does this itself).
-- `semantic-release.jsonc` - legacy semantic-release plugin chain, kept for repos
-  not yet on the shared release pipeline.
 - `dependabot.yml` - grouped weekly npm + github-actions updates with a 7-day
   cooldown.
 - `caller-workflows/` - minimal stubs consuming the reusable workflows, including
@@ -402,11 +395,8 @@ immutable semver tag for that comment and for Dependabot to compare against.
 2. Replace `codeql.yml`, `dependency-review.yml`, and `pr-title.yml` with their
    caller stubs. Keep the CodeQL `schedule:` cron and the PR-title
    `pull_request_target` trigger.
-3. Confirm `version-bump.mjs` matches `templates/version-bump.mjs` and the
-   `"release"` block matches `templates/semantic-release.jsonc` (adjust the
-   lockfile asset and `styles.css` presence).
-4. Align `.github/dependabot.yml` with `templates/dependabot.yml`, and add a
+3. Align `.github/dependabot.yml` with `templates/dependabot.yml`, and add a
    `github-actions` entry so the SHA pins get updated.
-5. Open a PR. Verify all four checks run and that required-check names still match
+4. Open a PR. Verify all four checks run and that required-check names still match
    your branch protection (the job names are `Test`, `Build + Lint`,
    `Analyze (...)`, `Dependency Review`, `Validate PR title`).
