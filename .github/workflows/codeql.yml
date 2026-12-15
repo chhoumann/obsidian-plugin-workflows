@@ -42,7 +42,7 @@ jobs:
                 language: ${{ fromJSON(inputs.languages) }}
         steps:
             - name: Harden Runner
-              uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+              uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
               with:
                   egress-policy: audit
             - name: Checkout
@@ -50,11 +50,11 @@ jobs:
               with:
                   persist-credentials: false
             - name: Initialize CodeQL
-              uses: github/codeql-action/init@6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee # v4.39.0
+              uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
               with:
                   languages: ${{ matrix.language }}
                   queries: security-extended
             - name: Perform CodeQL Analysis
-              uses: github/codeql-action/analyze@6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee # v4.39.0
+              uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
               with:
                   category: "/language:${{ matrix.language }}"
