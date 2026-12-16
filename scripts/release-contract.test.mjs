@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
 	assertReleaseVersion,
 	createArtifactManifest,
@@ -11,6 +12,7 @@ import {
 	validateCurrentVersionFiles,
 	validateMergedRelease,
 	validatePreviousTagHistory,
+	validateReleasedHistory,
 	validateReleasePr,
 	validateVersionFiles,
 } from "./release-contract.mjs";
@@ -355,6 +357,77 @@ describe("previous tag history", () => {
 			() => validatePreviousTagHistory({ previousRoot: previous, baseRoot: base, config: npmConfig }),
 			/history diverges from the previous release tag/,
 		);
+	});
+});
+
+describe("released history in CI", () => {
+	// notetweet_obsidian at its 0.7.2 release tag (9d50890). PR #112 raised
+	// manifest.minAppVersion to 1.13.4 and also rewrote the released 0.7.2 entry,
+	// which only failed at release time.
+	const notetweetTag = fileURLToPath(new URL("./fixtures/notetweet-0.7.2/", import.meta.url));
+
+	async function readFixture(name) {
+		return JSON.parse(await fs.readFile(path.join(notetweetTag, name), "utf8"));
+	}
+
+	async function writeCommit(name, { manifest = {}, versions = {} } = {}) {
+		const root = await makeTempRoot(name);
+		await writeJson(path.join(root, "manifest.json"), { ...(await readFixture("manifest.json")), ...manifest });
+		await writeJson(path.join(root, "versions.json"), { ...(await readFixture("versions.json")), ...versions });
+		return root;
+	}
+
+	const validate = (root) =>
+		validateReleasedHistory({ config: pnpmConfig, releasedRoot: notetweetTag, root });
+
+	it("rejects notetweet #112 rewriting the released 0.7.2 entry", async () => {
+		const root = await writeCommit("notetweet-112", {
+			manifest: { minAppVersion: "1.13.4" },
+			versions: { "0.7.2": "1.13.4" },
+		});
+		assert.throws(
+			() => validate(root),
+			{ message: 'versions.json history diverges from the previous release tag: 0.7.2 is "1.13.4", released "1.13.0".' },
+		);
+	});
+
+	it("accepts a minAppVersion raise that leaves versions.json alone", async () => {
+		const root = await writeCommit("floor-raise", { manifest: { minAppVersion: "1.13.4" } });
+		assert.deepEqual(validate(root), { baseMinAppVersion: "1.13.4", previousMinAppVersion: "1.13.0" });
+	});
+
+	it("accepts the release commit that records the raised floor", async () => {
+		const root = await writeCommit("release-0.8.0", {
+			manifest: { minAppVersion: "1.13.4", version: "0.8.0" },
+			versions: { "0.8.0": "1.13.4" },
+		});
+		assert.deepEqual(validate(root), { baseMinAppVersion: "1.13.4", previousMinAppVersion: "1.13.0" });
+	});
+
+	it("rejects a release commit that also rewrites an older entry", async () => {
+		const root = await writeCommit("release-and-rewrite", {
+			manifest: { minAppVersion: "1.13.4", version: "0.8.0" },
+			versions: { "0.7.2": "1.13.4", "0.8.0": "1.13.4" },
+		});
+		assert.throws(() => validate(root), /0\.7\.2 is "1\.13\.4", released "1\.13\.0"/);
+	});
+
+	it("rejects an entry for an unreleased version other than the manifest's", async () => {
+		const root = await writeCommit("stray-entry", { versions: { "0.8.0": "1.13.0" } });
+		assert.throws(() => validate(root), /0\.8\.0 is "1\.13\.0", released absent/);
+	});
+
+	it("rejects a deleted released entry", async () => {
+		const root = await writeCommit("deleted-entry");
+		const versions = await readFixture("versions.json");
+		delete versions["0.3.3"];
+		await writeJson(path.join(root, "versions.json"), versions);
+		assert.throws(() => validate(root), /0\.3\.3 is absent, released "0\.9\.12"/);
+	});
+
+	it("rejects a manifest floor below the released one", async () => {
+		const root = await writeCommit("lowered-floor", { manifest: { minAppVersion: "1.12.0" } });
+		assert.throws(() => validate(root), /must not be lower than previous release 1\.13\.0/);
 	});
 });
 
