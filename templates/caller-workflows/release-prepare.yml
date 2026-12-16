@@ -44,12 +44,9 @@ jobs:
             (github.event.workflow_run.conclusion == 'success' &&
              github.event.workflow_run.event == 'push' &&
              github.event.workflow_run.head_branch == 'master')
-        # The pinned v5.0.0 reusable requests both writes. Reduce to contents: read
-        # when updating to a pin that uses the App token alone for writes.
         permissions:
-            contents: write
-            pull-requests: write
-        uses: chhoumann/obsidian-plugin-workflows/.github/workflows/release-prepare.yml@d6b3b8c2cf460059238043b32a08dcaa3be4828f # v5.0.0
+            contents: read
+        uses: chhoumann/obsidian-plugin-workflows/.github/workflows/release-prepare.yml@5e721525775ffc0461c9628e0ad05c50315356af # v5.2.0
         with:
             plugin-name: podnotes
             package-manager: npm

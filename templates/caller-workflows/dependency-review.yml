@@ -13,7 +13,7 @@ permissions:
 
 jobs:
     dependency-review:
-        uses: chhoumann/obsidian-plugin-workflows/.github/workflows/dependency-review.yml@d6b3b8c2cf460059238043b32a08dcaa3be4828f # v5.0.0
+        uses: chhoumann/obsidian-plugin-workflows/.github/workflows/dependency-review.yml@5e721525775ffc0461c9628e0ad05c50315356af # v5.2.0
         permissions:
             contents: read
             pull-requests: write
