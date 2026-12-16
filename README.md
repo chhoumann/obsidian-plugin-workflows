@@ -15,7 +15,7 @@ truth. Each plugin repo consumes the workflows via `workflow_call` and pins a
 version, so a fix lands once here and every consumer picks it up.
 
 This repo carries two things: the **reusable CI/quality workflows** (`ci.yml`,
-`codeql.yml`, `dependency-review.yml`, `pr-title.yml`) and the **shared forensic
+`obsidian-e2e.yml`, `codeql.yml`, `dependency-review.yml`, `pr-title.yml`) and the **shared forensic
 release pipeline** (`release-prepare.yml`, `release-validate.yml`, `release.yml`
 plus the `scripts/` release toolkit). All four plugin repos standardize on the
 same PR-to-release model; a consumer keeps only thin caller stubs and pins a ref.
@@ -73,12 +73,55 @@ for overrides in CI and release builds. Each additional check or verification
 line runs in its own Bash process with `-eo pipefail`. Shell state such as
 working directories and variables does not carry over between lines.
 
+**Release history check.** Before installing, Build + Lint compares
+`versions.json` and `manifest.json` with the newest stable release tag behind the
+commit, the same rule the release workflow applies to its base. A PR that edits
+or deletes a released `versions.json` entry, or lowers `minAppVersion` below the
+released floor, fails here instead of failing the next release. Raising
+`minAppVersion` without touching `versions.json` passes; the release PR records
+the new floor. The release PR itself may add exactly the entry for its
+`manifest.json` version. Repos without `versions.json` or without a release tag
+skip the check. The job checks out full history so it can find the tag.
+
 **No path filters on the caller.** Test and Build + Lint are meant to be required
 status checks. A required check gated behind a path filter never runs on a
 docs-only PR and stays pending forever, deadlocking merge. The caller stub
 triggers on every `push`/`pull_request` with no `paths`/`paths-ignore`.
 
 Example caller: [`templates/caller-workflows/ci.yml`](./templates/caller-workflows/ci.yml).
+
+### `obsidian-e2e.yml`
+
+Desktop E2E against pinned Obsidian builds, one job per version, named
+`E2E (Obsidian <version>)`. Each job installs dependencies (frozen lockfile),
+downloads `obsidian-<version>.tar.gz` from `obsidianmd/obsidian-releases`,
+checks its SHA-256 against the pin, installs Xvfb, and runs `e2e-command`.
+
+| Input | Type | Default | Purpose |
+| --- | --- | --- | --- |
+| `obsidian-versions` | string | required | JSON list of `{"version", "sha256"}` objects. |
+| `e2e-command` | string | required | Bash script that builds and runs the suite. |
+| `package-manager` | string | `pnpm` | `pnpm` or `npm`. Drives setup, cache, and install. |
+| `node-version` | string | `"24"` | Passed to `actions/setup-node`. |
+| `artifact-paths` | string | `""` (skipped) | Paths uploaded when the suite fails, one per line. |
+
+`e2e-command` runs as a single Bash script with `-eo pipefail`, so variables it
+exports carry to later lines. It sees `OBSIDIAN_VERSION`, `OBSIDIAN_APP` (the
+app executable) and `OBSIDIAN_CLI` (the `obsidian-cli` client next to it).
+Obsidian is not started for you: the command starts it, for example with the
+[`obsidian-e2e`](https://github.com/chhoumann/obsidian-e2e) runner, which uses
+the Xvfb install on a headless runner. The runner tears down anything still
+running when the job ends.
+
+Pin the plugin's `minAppVersion` and the current stable release. Take each
+`sha256` from a tarball you downloaded and checked yourself.
+
+**Call it from the CI workflow,** as a second job next to `ci.yml`.
+`release-prepare` runs when the `CI` workflow succeeds, so an E2E job in a
+separate workflow could fail without holding back the release.
+
+Example caller: the `e2e` job in
+[`templates/caller-workflows/ci.yml`](./templates/caller-workflows/ci.yml).
 
 ### `codeql.yml`
 
@@ -392,11 +435,15 @@ immutable semver tag for that comment and for Dependabot to compare against.
    [`ci.yml` caller stub](./templates/caller-workflows/ci.yml); set
    `package-manager`, `node-version`, and any command overrides to match the
    repo's scripts. Keep triggers path-filter-free.
-2. Replace `codeql.yml`, `dependency-review.yml`, and `pr-title.yml` with their
+2. If the plugin has a desktop E2E suite, replace its hand-written E2E job with
+   the `e2e` job from the same stub and move the suite's commands into
+   `e2e-command`.
+3. Replace `codeql.yml`, `dependency-review.yml`, and `pr-title.yml` with their
    caller stubs. Keep the CodeQL `schedule:` cron and the PR-title
    `pull_request_target` trigger.
-3. Align `.github/dependabot.yml` with `templates/dependabot.yml`, and add a
+4. Align `.github/dependabot.yml` with `templates/dependabot.yml`, and add a
    `github-actions` entry so the SHA pins get updated.
-4. Open a PR. Verify all four checks run and that required-check names still match
+5. Open a PR. Verify all checks run and that required-check names still match
    your branch protection (the job names are `Test`, `Build + Lint`,
-   `Analyze (...)`, `Dependency Review`, `Validate PR title`).
+   `E2E (Obsidian <version>)`, `Analyze (...)`, `Dependency Review`,
+   `Validate PR title`).

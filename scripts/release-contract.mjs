@@ -390,6 +390,43 @@ export function validateVersionFiles(options) {
 }
 
 /**
+ * The release-time rule behind validatePreviousTagHistory and validateReleasedHistory:
+ * the compatibility floor may only rise, and the recorded version history must
+ * equal the release tag's.
+ * @param {{ previousManifest: Record<string, unknown>; previousVersions: Record<string, unknown>; manifest: Record<string, unknown>; versions: Record<string, unknown> }} input
+ */
+function assertHistoryMatchesRelease(input) {
+	const previousMinAppVersion = assertMinAppVersion(
+		input.previousManifest.minAppVersion,
+		"previous tag",
+	);
+	const baseMinAppVersion = assertMinAppVersion(input.manifest.minAppVersion, "base");
+	if (compareVersions(baseMinAppVersion, previousMinAppVersion) < 0) {
+		throw new Error(
+			`Base minAppVersion ${baseMinAppVersion} must not be lower than previous release ${previousMinAppVersion}.`,
+		);
+	}
+	const keys = new Set([...Object.keys(input.previousVersions), ...Object.keys(input.versions)]);
+	const drift = [...keys]
+		.filter(
+			(key) =>
+				Object.hasOwn(input.previousVersions, key) !== Object.hasOwn(input.versions, key) ||
+				!isDeepStrictEqual(input.previousVersions[key], input.versions[key]),
+		)
+		.map((key) => {
+			const released = JSON.stringify(input.previousVersions[key]) ?? "absent";
+			const current = JSON.stringify(input.versions[key]) ?? "absent";
+			return `${key} is ${current}, released ${released}`;
+		});
+	if (drift.length > 0) {
+		throw new Error(
+			`versions.json history diverges from the previous release tag: ${drift.join("; ")}.`,
+		);
+	}
+	return { baseMinAppVersion, previousMinAppVersion };
+}
+
+/**
  * Cross-checks the base of a release against the previous published tag: the
  * compatibility floor may only rise, and the recorded version history must be
  * byte-identical (versions.json is append-only and only a release PR touches it,
@@ -399,24 +436,35 @@ export function validateVersionFiles(options) {
  */
 export function validatePreviousTagHistory(options) {
 	const config = options.config;
-	const previousManifest = readJson(options.previousRoot, "manifest.json", config);
-	const baseManifest = readJson(options.baseRoot, "manifest.json", config);
-	const previousVersions = readJson(options.previousRoot, "versions.json", config);
-	const baseVersions = readJson(options.baseRoot, "versions.json", config);
-	const previousMinAppVersion = assertMinAppVersion(
-		previousManifest.minAppVersion,
-		"previous tag",
-	);
-	const baseMinAppVersion = assertMinAppVersion(baseManifest.minAppVersion, "base");
-	if (compareVersions(baseMinAppVersion, previousMinAppVersion) < 0) {
-		throw new Error(
-			`Base minAppVersion ${baseMinAppVersion} must not be lower than previous release ${previousMinAppVersion}.`,
-		);
-	}
-	if (!isDeepStrictEqual(previousVersions, baseVersions)) {
-		throw new Error("versions.json history diverges from the previous release tag.");
-	}
-	return { baseMinAppVersion, previousMinAppVersion };
+	return assertHistoryMatchesRelease({
+		manifest: readJson(options.baseRoot, "manifest.json", config),
+		previousManifest: readJson(options.previousRoot, "manifest.json", config),
+		previousVersions: readJson(options.previousRoot, "versions.json", config),
+		versions: readJson(options.baseRoot, "versions.json", config),
+	});
+}
+
+/**
+ * The CI-time form of validatePreviousTagHistory, so a PR that rewrites released
+ * history fails its own checks instead of the next release. `root` is any commit
+ * and `releasedRoot` holds the newest release tag in its history. A release
+ * commit (its manifest version is not in the tag's versions.json yet) may add
+ * exactly that version's entry; every other commit must match the tag.
+ * @param {{ releasedRoot: string; root: string; config: ReturnType<typeof resolveReleaseConfig> }} options
+ */
+export function validateReleasedHistory(options) {
+	const config = options.config;
+	const manifest = readJson(options.root, "manifest.json", config);
+	const previousVersions = readJson(options.releasedRoot, "versions.json", config);
+	const versions = structuredClone(readJson(options.root, "versions.json", config));
+	const version = assertReleaseVersion(manifest.version);
+	if (!Object.hasOwn(previousVersions, version)) delete versions[version];
+	return assertHistoryMatchesRelease({
+		manifest,
+		previousManifest: readJson(options.releasedRoot, "manifest.json", config),
+		previousVersions,
+		versions,
+	});
 }
 
 /**
@@ -592,6 +640,12 @@ async function main() {
 			baseRoot: requiredOption(options, "base-root"),
 			config: configFromOptions(options),
 			previousRoot: requiredOption(options, "previous-root"),
+		});
+	} else if (command === "validate-history") {
+		result = validateReleasedHistory({
+			config: configFromOptions(options),
+			releasedRoot: requiredOption(options, "released-root"),
+			root: requiredOption(options, "root"),
 		});
 	} else if (command === "validate-pr") {
 		const input = JSON.parse(readRegularFile(requiredOption(options, "input")).toString("utf8"));

@@ -113,6 +113,9 @@ jobs:
             - name: Checkout
               uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
+                  # Full history and tags, so the release-history check can find
+                  # the newest release tag behind this commit.
+                  fetch-depth: 0
                   persist-credentials: false
             - name: Setup pnpm
               if: inputs.package-manager == 'pnpm'
@@ -123,6 +126,40 @@ jobs:
                   node-version: ${{ inputs.node-version }}
                   check-latest: true
                   cache: ${{ inputs.package-manager }}
+            - name: Checkout release toolkit
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  # The reusable workflow's own commit, as in the release workflows.
+                  repository: ${{ job.workflow_repository }}
+                  ref: ${{ job.workflow_sha }}
+                  path: .release-toolkit
+                  sparse-checkout: scripts/release-contract.mjs
+                  sparse-checkout-cone-mode: false
+                  persist-credentials: false
+            # The release workflow refuses a release whose versions.json history
+            # differs from the previous release tag. Checking the same rule here
+            # fails the PR that rewrites history instead of the next release.
+            - name: Check versions.json against the last release
+              run: |
+                  TOOLKIT="$RUNNER_TEMP/release-toolkit"
+                  mv .release-toolkit "$TOOLKIT"
+                  if [ ! -f versions.json ]; then
+                      echo "No versions.json; skipping release history check."
+                      exit 0
+                  fi
+                  TAG="$(git tag --merged HEAD | grep -E '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' | sort -V | tail -n 1 || true)"
+                  if [ -z "$TAG" ]; then
+                      echo "No release tag behind HEAD; skipping release history check."
+                      exit 0
+                  fi
+                  RELEASED="$RUNNER_TEMP/released-$TAG"
+                  mkdir "$RELEASED"
+                  git show "$TAG:manifest.json" > "$RELEASED/manifest.json"
+                  git show "$TAG:versions.json" > "$RELEASED/versions.json"
+                  node "$TOOLKIT/scripts/release-contract.mjs" validate-history \
+                    --released-root "$RELEASED" \
+                    --root .
+                  echo "versions.json history matches release $TAG."
             - name: Install dependencies
               env:
                   PACKAGE_MANAGER: ${{ inputs.package-manager }}
