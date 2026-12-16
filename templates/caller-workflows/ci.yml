@@ -28,3 +28,32 @@ jobs:
             # One command per line. Example extra checks:
             check-commands: |
                 pnpm run check
+
+    # Desktop E2E against pinned Obsidian builds. Keep it in this workflow:
+    # release-prepare runs when "CI" succeeds, so a failing E2E job holds back
+    # the release. Delete the job if the plugin has no E2E suite.
+    e2e:
+        uses: chhoumann/obsidian-plugin-workflows/.github/workflows/obsidian-e2e.yml@d6b3b8c2cf460059238043b32a08dcaa3be4828f # v5.0.0
+        with:
+            package-manager: pnpm
+            node-version: "24"
+            # The manifest's minAppVersion and the current stable release.
+            # sha256 is the hash of obsidian-<version>.tar.gz.
+            obsidian-versions: |
+                [
+                    {"version": "1.13.4", "sha256": "ebac249f949b6894819fbb4bc5657ec8892f006cefed955d34a6c1ffe262f16b"},
+                    {"version": "1.15.1", "sha256": "09074f0635ecf366307d808d0fec06c01a87a0bcc66da6d34126ceece0eb8519"}
+                ]
+            # Runs as one Bash script with OBSIDIAN_APP and OBSIDIAN_CLI set.
+            # This example drives the obsidian-e2e runner.
+            e2e-command: |
+                pnpm run build
+                pnpm run --silent start:e2e-obsidian -- \
+                    --obsidian-app "$OBSIDIAN_APP" \
+                    --obsidian-bin "$OBSIDIAN_CLI" \
+                    --print-env > "$RUNNER_TEMP/e2e-env.sh"
+                . "$RUNNER_TEMP/e2e-env.sh"
+                HOME="$OBSIDIAN_E2E_OBSIDIAN_HOME" pnpm exec vitest run --config vitest.e2e.config.mts
+            artifact-paths: |
+                .obsidian-e2e-artifacts/
+                /tmp/my-plugin-obsidian-e2e/*/obsidian.log

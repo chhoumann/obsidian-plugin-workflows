@@ -16,11 +16,16 @@ concurrency:
     cancel-in-progress: true
 
 jobs:
+    # Consumers run the release toolkit on the node-version they pass in.
     test:
-        name: Test
+        name: Test (Node ${{ matrix.node }})
         runs-on: ubuntu-latest
         permissions:
             contents: read
+        strategy:
+            fail-fast: false
+            matrix:
+                node: ["22", "24", "26"]
         steps:
             - name: Harden Runner
               uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -38,7 +43,8 @@ jobs:
             - name: Setup Node
               uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
               with:
-                  node-version: 24
+                  node-version: ${{ matrix.node }}
+                  check-latest: true
                   cache: pnpm
 
             - name: Install
@@ -68,6 +74,47 @@ jobs:
                   grep -q "using pnpm v$TOOLKIT_PNPM" "$RUNNER_TEMP/toolkit-install.log"
                   test -f .release-toolkit/node_modules/conventional-commits-parser/package.json
                   test ! -e .release-toolkit/node_modules/handlebars
+
+    # The branch protection requires one "Test" check.
+    test-result:
+        name: Test
+        needs: test
+        if: always()
+        runs-on: ubuntu-latest
+        permissions: {}
+        steps:
+            - name: Require every Node version to pass
+              env:
+                  RESULT: ${{ needs.test.result }}
+              run: test "$RESULT" = success
+
+    # Boots each pinned Obsidian build headless through the shipped reusable
+    # workflow. The app opens its CLI socket once it has started.
+    obsidian-e2e:
+        # actionlint 1.7.12 rejects the $/ form, and checks the inputs of ./ calls.
+        uses: ./.github/workflows/obsidian-e2e.yml # zizmor: ignore[self-repository]
+        permissions:
+            contents: read
+        with:
+            obsidian-versions: |
+                [
+                    {"version": "1.13.4", "sha256": "ebac249f949b6894819fbb4bc5657ec8892f006cefed955d34a6c1ffe262f16b"},
+                    {"version": "1.15.1", "sha256": "09074f0635ecf366307d808d0fec06c01a87a0bcc66da6d34126ceece0eb8519"}
+                ]
+            e2e-command: |
+                export HOME="$RUNNER_TEMP/obsidian-home"
+                export XDG_RUNTIME_DIR="$HOME"
+                mkdir -p "$HOME"
+                xvfb-run -a "$OBSIDIAN_APP" --no-sandbox > "$RUNNER_TEMP/obsidian.log" 2>&1 &
+                # Boot takes a few seconds; a minute means it hung.
+                for _ in $(seq 60); do
+                    [ -S "$HOME/.obsidian-cli.sock" ] && break
+                    sleep 1
+                done
+                cat "$RUNNER_TEMP/obsidian.log"
+                test -S "$HOME/.obsidian-cli.sock"
+                grep -F "obsidian-$OBSIDIAN_VERSION/resources/obsidian.asar" "$RUNNER_TEMP/obsidian.log"
+                "$OBSIDIAN_CLI" version
 
     lint-workflows:
         name: Lint workflows
