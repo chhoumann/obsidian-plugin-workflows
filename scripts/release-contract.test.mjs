@@ -5,8 +5,20 @@ import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+	assertCommitSha,
+	assertPluginName,
+	assertPullNumber,
 	assertReleaseVersion,
 	createArtifactManifest,
+	recoveryBranch,
+	releaseBranch,
+	releaseBranchVersion,
+	releaseCommitMessage,
+	releasePrMarker,
+	releasePrMarkerBases,
+	releaseTitle,
+	verifyReleasePayload,
+	writeReleaseContext,
 	materializeVersionFiles,
 	resolveReleaseConfig,
 	validateCurrentVersionFiles,
@@ -651,5 +663,105 @@ describe("release artifact manifest", () => {
 				}),
 			/exactly/,
 		);
+	});
+});
+
+describe("release identity", () => {
+	it("derives every name and marker from the version", () => {
+		const base = "b".repeat(40);
+		assert.equal(releaseTitle("1.2.3"), "release(version): Release 1.2.3");
+		assert.equal(releaseBranch("1.2.3"), "release/1.2.3");
+		assert.equal(recoveryBranch("1.2.3"), "release-run/1.2.3");
+		assert.equal(
+			releaseCommitMessage("podnotes", "1.2.3", base),
+			`release(version): Release 1.2.3\n\npodnotes-release-commit schema=1 version=1.2.3 base=${base}`,
+		);
+		const marker = releasePrMarker("podnotes", "1.2.3", base);
+		assert.equal(marker, `<!-- podnotes-release-pr schema=1 version=1.2.3 base=${base} -->`);
+		assert.deepEqual(releasePrMarkerBases("podnotes", "1.2.3", `notes\n${marker}`), [base]);
+		// The dots are literal, and other plugins and versions do not count.
+		assert.deepEqual(releasePrMarkerBases("podnotes", "1.2.3", marker.replace("1.2.3", "1x2x3")), []);
+		assert.deepEqual(releasePrMarkerBases("notetweet", "1.2.3", marker), []);
+	});
+
+	it("parses only stable versions out of release branches", () => {
+		assert.equal(releaseBranchVersion("release/1.2.3"), "1.2.3");
+		for (const ref of ["release/1.2", "release/01.2.3", "release/1.2.3-beta.1", "release-run/1.2.3", "feature/release/1.2.3"]) {
+			assert.equal(releaseBranchVersion(ref), null, ref);
+		}
+	});
+
+	it("rejects malformed SHAs, plugin names and PR numbers", () => {
+		assert.throws(() => assertCommitSha("A".repeat(40), "Base SHA"), /Base SHA must be a full lowercase commit SHA/);
+		assert.throws(() => assertCommitSha("a".repeat(39), "Base SHA"), /full lowercase commit SHA/);
+		assert.throws(() => assertPluginName("Pod Notes"), /plugin-name must match/);
+		for (const value of ["0", "-1", "1.5", "07", "9007199254740993", ""]) {
+			assert.throws(() => assertPullNumber(value, "PR"), /PR must be a positive PR number/, value);
+		}
+		assert.equal(assertPullNumber(12, "PR"), 12);
+	});
+});
+
+describe("release payload", () => {
+	const identity = {
+		baseSha: "b".repeat(40), prNumber: 7, releaseSha: "c".repeat(40), repository: "chhoumann/podnotes", version: "2.17.4",
+	};
+
+	async function payload() {
+		const root = await makeTempRoot("payload");
+		await fs.writeFile(path.join(root, "main.js"), "bundle");
+		await fs.writeFile(path.join(root, "manifest.json"), JSON.stringify({ id: "podnotes", version: "2.17.4" }));
+		createArtifactManifest({
+			artifacts: ["main.js", "manifest.json"], config: npmConfig, output: path.join(root, "release-assets.json"), root,
+		});
+		writeReleaseContext({ identity, output: path.join(root, "release-context.json") });
+		await fs.writeFile(path.join(root, "release-notes.md"), "## 2.17.4\n");
+		return root;
+	}
+	const verify = (root, overrides = {}) =>
+		verifyReleasePayload({ config: npmConfig, identity, manifestId: "podnotes", root, ...overrides });
+
+	it("returns the verified assets and notes", async () => {
+		const result = verify(await payload());
+		assert.deepEqual([...result.assets.keys()], ["main.js", "manifest.json"]);
+		assert.equal(result.assets.get("main.js").contents.toString(), "bundle");
+		assert.equal(result.notes, "## 2.17.4\n");
+	});
+
+	const tampered = [
+		["an extra file", (root) => fs.writeFile(path.join(root, "extra.js"), "x"), /unexpected or missing files/],
+		["a missing asset", (root) => fs.rm(path.join(root, "main.js")), /unexpected or missing files/],
+		["changed asset bytes", (root) => fs.writeFile(path.join(root, "main.js"), "evil"), /does not match its manifest: main\.js/],
+		["a symlinked asset", async (root) => {
+			const outside = path.join(await makeTempRoot("outside"), "main.js");
+			await fs.rename(path.join(root, "main.js"), outside);
+			await fs.symlink(outside, path.join(root, "main.js"));
+		}, /Release input must be a regular file/],
+		["empty notes", (root) => fs.writeFile(path.join(root, "release-notes.md"), " \n"), /Release notes are empty/],
+		["another release's context", async (root) => {
+			const file = path.join(root, "release-context.json");
+			await fs.writeFile(file, JSON.stringify({ ...JSON.parse(await fs.readFile(file, "utf8")), prNumber: 8 }));
+		}, /Release context does not match/],
+	];
+	for (const [label, mutate, error] of tampered) {
+		it(`rejects ${label}`, async () => {
+			const root = await payload();
+			await mutate(root);
+			assert.throws(() => verify(root), error);
+		});
+	}
+
+	it("rejects a manifest for another plugin or version", async () => {
+		const root = await payload();
+		assert.throws(() => verify(root, { manifestId: "notetweet" }), /Plugin manifest identity does not match/);
+		assert.throws(() => verify(root, { identity: { ...identity, version: "2.17.5" } }), /Release context does not match/);
+	});
+
+	it("refuses to write a context for a malformed identity", async () => {
+		const root = await makeTempRoot("context");
+		for (const bad of [{ prNumber: 0 }, { releaseSha: "HEAD" }, { repository: "podnotes" }, { version: "v2.17.4" }]) {
+			assert.throws(() => writeReleaseContext({ identity: { ...identity, ...bad }, output: path.join(root, "c.json") }));
+		}
+		await assert.rejects(fs.access(path.join(root, "c.json")));
 	});
 });

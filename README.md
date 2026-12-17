@@ -157,10 +157,12 @@ Example caller: [`templates/caller-workflows/dependency-review.yml`](./templates
 ### `pr-title.yml`
 
 Validates the PR title as a Conventional Commit header
-(`<type>[(scope)][!]: <subject>`) in a few lines of shell, reading the live
-title with a read-only token. The title becomes the squash-merge commit,
-which drives the release version - so a bad title can't produce a wrong
-or missing release.
+(`<type>[(scope)][!]: <subject>`), reading the live title with a read-only
+token. The title becomes the squash-merge commit, which drives the release
+version, so the check runs the release planner's own parser and rules
+(`scripts/release-plan.mjs check-title`, from the toolkit at the pinned
+commit). The gate accepts exactly the headers the planner reads, and the log
+says which bump the title alone would cut under the default release policy.
 
 | Input | Type | Default | Purpose |
 | --- | --- | --- | --- |
@@ -211,7 +213,9 @@ A caller stub sets the token ceiling with a top-level or per-job `permissions:`
 that grants the union its reusable needs; the reusable scopes each job down from
 there. Copy the stubs and keep the commit SHA pin; the toolkit scripts are checked out from
 the reusable workflow's own commit (`job.workflow_repository` /
-`job.workflow_sha`), so the `uses:` ref is the single version pin.
+`job.workflow_sha`), so the `uses:` ref is the single version pin. Every job
+moves the toolkit to `$RUNNER_TEMP/release-toolkit`, outside the caller's
+checkout, and the `github-script` steps only import and call its modules.
 
 ### Inputs
 
@@ -239,9 +243,11 @@ adds: `pr-number`, `release-merger-login` (empty = repo owner), and
 **`release-policy`** accepts a JSON array of v5 rules. An empty input defaults
 to `[{"scope":"deps","type":"build","release":"patch"}]`. Use `[]` to drop that
 rule. Unmatched commits still follow the built-in rules, including `feat` for
-minor, `fix` and `perf` for patch, and a `BREAKING CHANGE:` footer for major.
-The Angular preset does not infer a breaking change from `feat!:` or
-`BREAKING-CHANGE:`.
+minor, `fix` and `perf` for patch, and a breaking change for major. Commits are
+parsed with the Conventional Commits preset, so a `!` before the colon
+(`feat!:`, `fix(api)!:`) or a `BREAKING CHANGE:` / `BREAKING-CHANGE:` footer
+marks a breaking change. The `breaking` and `revert` matchers accept only
+`true`; every other matcher is a non-empty string.
 
 String matchers use micromatch globs. A matching `release: false` suppresses
 the built-in bump for that commit. It clears an earlier patch or minor match
@@ -279,6 +285,12 @@ otherwise. The layered checks:
 - **Durable recovery branch** `release-run/<version>` - pins the exact release SHA
   so a failed or re-run release recovers to the same commit; deleted only after a
   verified publish.
+- **Sealed toolkit** - the build job installs the toolkit outside the release
+  tree, makes it read-only, and records its digest before the caller's install,
+  build, and verify commands run. The digest is checked again before the
+  toolkit validates or hashes anything afterwards. This stops repo tooling from
+  rewriting the toolkit. Code with root on the runner could still subvert the
+  whole job.
 - **Attestation + post-publish verification** - `actions/attest` signs the
   assets. Publish verifies the source ref and digest, signer workflow path and
   reusable workflow SHA, then downloads and re-hashes every remote asset.
@@ -290,10 +302,10 @@ base, release, and previous-tag commits and runs the pinned contract script
 (`validate-release`), the same model prepare and the release stage use, so the
 workflows cannot drift from the contract.
 
-The read-only forensic API calls in validate and resolve are wrapped in a bounded
-retry (up to four attempts on a transient 5xx) so a momentary API outage cannot
-strand a release the maintainer already merged; only reads are retried, never the
-recovery-branch or dispatch writes.
+Read-only API calls in the release modules are wrapped in a bounded retry (up
+to four attempts on a transient 5xx) so a momentary API outage cannot strand a
+release the maintainer already merged; only reads are retried, never ref,
+dispatch, or release writes.
 
 The App token is used **only** in prepare, to author the release commit and PR as
 the bot the maintainer controls. Tags and the GitHub release are created by the

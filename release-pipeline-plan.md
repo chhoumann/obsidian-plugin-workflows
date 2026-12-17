@@ -85,12 +85,22 @@ privileges. Keeping them apart preserves least privilege per stage.
 
 ## Release toolkit
 
-Prepare and build check out the reusable workflow's own commit into
-`.release-toolkit` and install the locked toolkit with lifecycle scripts
+Every release job checks out the reusable workflow's own commit and moves it
+to `$RUNNER_TEMP/release-toolkit`, outside the caller's checkout. Prepare,
+build and the PR-title gate install the locked toolkit with lifecycle scripts
 disabled. The planner uses the conventional commits parser and revert filter,
-the Angular preset and changelog writer, and micromatch for policy rules.
-Prepare reads the caller's version files and Git history. Build validates
-the plan and previous tag before installing the caller's dependencies.
+the Conventional Commits preset and changelog writer, and micromatch for policy
+rules. The PR-title gate runs the same parser (`release-plan.mjs check-title`).
+Prepare reads the caller's version files and Git history. Build validates the
+plan and previous tag before installing the caller's dependencies, seals the
+toolkit (read-only, digest recorded as a step output) before the caller's
+commands, and re-verifies the digest before using it again.
+
+The `github-script` steps are thin shims over `scripts/release-forensics.mjs`
+(merged-PR forensics for validate and resolve), `scripts/release-prepare.mjs`,
+`scripts/release-publish.mjs` and the shared `scripts/release-github.mjs`. Release
+identity (branch names, titles, markers) and the release payload check live in
+`scripts/release-contract.mjs`.
 
 ## Parameterization (the variable surface)
 

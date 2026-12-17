@@ -3,13 +3,15 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
-import angular from "conventional-changelog-angular";
+import conventionalCommits from "conventional-changelog-conventionalcommits";
 import { writeChangelogString } from "conventional-changelog-writer";
 import { filterRevertedCommitsSync } from "conventional-commits-filter";
 import { CommitParser } from "conventional-commits-parser";
 import micromatch from "micromatch";
 import {
 	assertReleaseVersion,
+	compareVersions,
+	isReleaseVersion,
 	resolveReleaseConfig,
 	validateCurrentVersionFiles,
 } from "./release-contract.mjs";
@@ -17,8 +19,19 @@ import {
 /** @type {Array<{ type: string; scope?: string; release: "patch" }>} */
 export const DEFAULT_RELEASE_RULES = [{ scope: "deps", type: "build", release: "patch" }];
 
+/** The PR-title gate's default types. The squash-merge commit is the PR title. */
+export const DEFAULT_TITLE_TYPES = [
+	"feat", "fix", "perf", "docs", "style", "refactor", "test", "build", "ci", "chore", "revert", "release",
+];
+
 const RELEASE_RULE_RELEASES = new Set([false, "major", "minor", "patch"]);
-const preset = angular();
+// Flags that, when true, require a breaking-change note or a revert. A false
+// flag would impose no condition at all, so the policy rejects it.
+const RELEASE_RULE_FLAGS = new Set(["breaking", "revert"]);
+// Conventional Commits 1.0: a "!" before the colon, or a BREAKING CHANGE /
+// BREAKING-CHANGE footer, marks a breaking change. The PR-title gate parses
+// titles with this same preset, so both always agree on the header grammar.
+const preset = conventionalCommits();
 
 // A caller's rules replace the deps policy. Unmatched commits still use these
 // v5 defaults, including the fields the parser accepts as commit metadata.
@@ -74,13 +87,38 @@ function analyzeCommits(commits, rules) {
 	return result;
 }
 
-function generateNotes(commits, url, previousTag, version, date) {
-	// Normalize Git's scp-style remotes as well as HTTPS, git+https and SSH.
-	const remote = url.replace(/\.git$/i, "").replace(/^([^/]+?):(?!\/\/)/, "ssh://$1/");
-	const { protocol, hostname, port, pathname } = new URL(remote);
+/**
+ * Resolves package.json `repository` to the web host and path used for links.
+ * Accepts URLs (https, git+https, ssh), scp-style remotes, and npm's GitHub
+ * shorthands (`owner/repo`, `github:owner/repo`).
+ * @param {string} url
+ */
+export function repositoryLinks(url) {
+	const trimmed = url.trim().replace(/\.git$/i, "");
+	const shorthand = /^(?:github:)?([\w.-]+)\/([\w.-]+)$/.exec(trimmed);
+	// Normalize Git's scp-style remotes ([user@]host:path) to an ssh URL.
+	const remote = shorthand
+		? `https://github.com/${shorthand[1]}/${shorthand[2]}`
+		: trimmed.replace(/^((?:[^/@:]+@)?[^/@:]+):(?!\/\/)/, "ssh://$1/");
+	let parsed;
+	try {
+		parsed = new URL(remote);
+	} catch {
+		throw new Error(`Unsupported package.json repository for release notes: ${url}`);
+	}
+	const { protocol, hostname, port, pathname } = parsed;
+	const [, owner, repository] = /^\/([^/]+)\/([^/]+)\/?$/.exec(pathname) ?? [];
+	// A bare scheme such as gitlab:owner/repo parses as a URL with no host.
+	if (!hostname.includes(".") || !owner || !repository) {
+		throw new Error(`Unsupported package.json repository for release notes: ${url}`);
+	}
 	const webPort = port && !protocol.includes("ssh") ? `:${port}` : "";
 	const host = `${protocol.endsWith("http:") ? "http" : "https"}://${hostname}${webPort}`;
-	const [, owner, repository] = /^\/([^/]+)\/(.+)$/.exec(pathname) ?? [];
+	return { host, owner, repository };
+}
+
+function generateNotes(commits, url, previousTag, version, date) {
+	const { host, owner, repository } = repositoryLinks(url);
 	// Only the notes parser recognizes gh- references. They can otherwise
 	// change which lines are part of the body matched by a release rule.
 	return writeChangelogString(
@@ -88,8 +126,7 @@ function generateNotes(commits, url, previousTag, version, date) {
 		{
 			host, owner, repository, version, previousTag, currentTag: version,
 			linkCompare: Boolean(previousTag),
-			commit: "commit",
-			issue: "issues",
+			linkReferences: true,
 		},
 		{ ...preset.writer, finalizeContext: (context) => ({ ...context, date }) },
 	);
@@ -120,12 +157,12 @@ function assertReleaseRules(value) {
 		}
 		for (const key of matcherKeys) {
 			const matcher = rule[key];
-			// The analyzer matches string fields (type, scope, subject, ...) and
-			// boolean fields (breaking, revert), so both shapes are release rules.
-			if (typeof matcher !== "boolean" && (typeof matcher !== "string" || !matcher)) {
-				throw new Error(
-					`Release rule at index ${index} must set ${key} to a non-empty string or boolean.`,
-				);
+			if (RELEASE_RULE_FLAGS.has(key)) {
+				if (matcher !== true) {
+					throw new Error(`Release rule at index ${index} must set ${key} to true.`);
+				}
+			} else if (typeof matcher !== "string" || !matcher) {
+				throw new Error(`Release rule at index ${index} must set ${key} to a non-empty string.`);
 			}
 		}
 	}
@@ -153,27 +190,9 @@ function git(cwd, args) {
 	}).trim();
 }
 
-/** @param {string} version */
-function versionParts(version) {
-	assertReleaseVersion(version);
-	return version.split(".").map(Number);
-}
-
-/** @param {string} left @param {string} right */
-function compareVersions(left, right) {
-	const leftParts = versionParts(left);
-	const rightParts = versionParts(right);
-	for (let index = 0; index < 3; index += 1) {
-		if (leftParts[index] !== rightParts[index]) {
-			return leftParts[index] - rightParts[index];
-		}
-	}
-	return 0;
-}
-
 /** @param {string} version @param {string} releaseType */
 export function incrementVersion(version, releaseType) {
-	const [major, minor, patchVersion] = versionParts(version);
+	const [major, minor, patchVersion] = assertReleaseVersion(version).split(".").map(Number);
 	if (releaseType === "major") return `${major + 1}.0.0`;
 	if (releaseType === "minor") return `${major}.${minor + 1}.0`;
 	if (releaseType === "patch") return `${major}.${minor}.${patchVersion + 1}`;
@@ -199,7 +218,7 @@ function latestStableTag(cwd, expectedVersion) {
 	let tags = output
 		.split("\n")
 		.map((tag) => tag.trim())
-		.filter((tag) => /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(tag))
+		.filter(isReleaseVersion)
 		.sort((left, right) => compareVersions(right, left));
 	if (expectedVersion) {
 		let expectedTagSha;
@@ -324,39 +343,93 @@ export async function calculateReleasePlan(options) {
 	};
 }
 
-/** @param {string[]} argv */
-function parseArgs(argv) {
-	/** @type {{ cwd: string; packageManager?: string; expectedVersion?: string; notesOutput?: string; output?: string; releasePolicy?: string }} */
-	const options = { cwd: process.cwd() };
+/**
+ * Validates a PR title with the planner's own parser and rules. The title
+ * becomes the squash-merge commit, so a title this accepts is exactly a header
+ * the planner reads, and `release` is the bump the title alone cuts under the
+ * given policy. A `BREAKING CHANGE:` footer in the squash body can still raise
+ * it to major.
+ * @param {string} title
+ * @param {{ types?: string[]; releaseRules?: Array<Record<string, unknown>> }} [options]
+ */
+export function checkTitle(title, options = {}) {
+	const types = options.types ?? DEFAULT_TITLE_TYPES;
+	const releaseRules =
+		options.releaseRules === undefined ? DEFAULT_RELEASE_RULES : assertReleaseRules(options.releaseRules);
+	if (!Array.isArray(types) || types.length === 0 || !types.every((type) => /^\w+$/.test(type))) {
+		throw new Error("Allowed PR title types must be a non-empty list of words.");
+	}
+	const error = new Error(
+		"PR title is not a Conventional Commit header (<type>[(scope)][!]: <subject>). " +
+			`Allowed types: ${types.join(", ")}.`,
+	);
+	if (typeof title !== "string" || /[\r\n]/.test(title)) throw error;
+	const [commit] = parsedCommits([{ message: title }]);
+	if (!commit || !types.includes(commit.type) || !commit.subject?.trim()) throw error;
+	return {
+		breaking: commit.notes.length > 0,
+		release: analyzeCommits([{ message: title }], releaseRules) ?? false,
+		scope: commit.scope ?? null,
+		type: commit.type,
+	};
+}
+
+/** @param {string} value */
+function parseTypes(value) {
+	return value.split(/[\n,]/).map((type) => type.trim()).filter(Boolean);
+}
+
+/**
+ * @param {string[]} argv
+ * @param {Record<string, string>} names Maps each --flag to its option key.
+ */
+function parseArgs(argv, names) {
+	/** @type {Record<string, string>} */
+	const options = {};
 	for (let index = 0; index < argv.length; index += 2) {
 		const key = argv[index];
 		const value = argv[index + 1];
 		if (!key?.startsWith("--") || value === undefined) {
 			throw new Error(`Invalid release-plan argument near ${String(key)}.`);
 		}
-		if (key === "--cwd") options.cwd = value;
-		else if (key === "--package-manager") options.packageManager = value;
-		else if (key === "--expected-version") options.expectedVersion = value;
-		else if (key === "--notes-output") options.notesOutput = value;
-		else if (key === "--output") options.output = value;
-		else if (key === "--release-policy") options.releasePolicy = value;
-		else throw new Error(`Unknown release-plan option: ${key}`);
+		const name = names[key.slice(2)];
+		if (!name) throw new Error(`Unknown release-plan option: ${key}`);
+		options[name] = value;
 	}
 	return options;
 }
 
-async function main() {
-	const options = parseArgs(process.argv.slice(2));
+/** @param {string[]} argv */
+function checkTitleCommand(argv) {
+	const options = parseArgs(argv, { "release-policy": "releasePolicy", title: "title", types: "types" });
+	if (options.title === undefined) throw new Error("Missing --title.");
+	const result = checkTitle(options.title, {
+		releaseRules: parseReleasePolicy(options.releasePolicy),
+		types: options.types === undefined ? undefined : parseTypes(options.types),
+	});
+	console.log(JSON.stringify(result));
+}
+
+/** @param {string[]} argv */
+async function planCommand(argv) {
+	const options = parseArgs(argv, {
+		cwd: "cwd",
+		"expected-version": "expectedVersion",
+		"notes-output": "notesOutput",
+		output: "output",
+		"package-manager": "packageManager",
+		"release-policy": "releasePolicy",
+	});
 	const expectedVersion = options.expectedVersion
 		? assertReleaseVersion(options.expectedVersion)
 		: undefined;
 	const plan = await calculateReleasePlan({
-		cwd: path.resolve(options.cwd),
+		cwd: path.resolve(options.cwd ?? process.cwd()),
 		expectedVersion,
 		packageManager: options.packageManager,
 		releaseRules: parseReleasePolicy(options.releasePolicy),
 	});
-	if (options.expectedVersion) {
+	if (expectedVersion) {
 		if (!plan.release || plan.nextVersion !== expectedVersion) {
 			throw new Error(
 				`Release plan version is ${plan.release ? plan.nextVersion : "none"}, expected ${expectedVersion}.`,
@@ -374,8 +447,19 @@ async function main() {
 const isMain =
 	process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isMain) {
-	main().catch((error) => {
-		console.error(error);
-		process.exitCode = 1;
-	});
+	const [command, ...argv] = process.argv.slice(2);
+	if (command === "check-title") {
+		try {
+			checkTitleCommand(argv);
+		} catch (error) {
+			// Only the message: a title must never reach the log as a stack trace.
+			console.error(error instanceof Error ? error.message : String(error));
+			process.exitCode = 1;
+		}
+	} else {
+		planCommand(process.argv.slice(2)).catch((error) => {
+			console.error(error);
+			process.exitCode = 1;
+		});
+	}
 }

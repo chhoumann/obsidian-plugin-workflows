@@ -9,11 +9,12 @@
 	},
 	"license": "MIT",
 	"devDependencies": {
-		"conventional-changelog-angular": "8.3.1",
+		"conventional-changelog-conventionalcommits": "9.3.1",
 		"conventional-changelog-writer": "8.4.0",
 		"conventional-commits-filter": "5.0.0",
 		"conventional-commits-parser": "6.4.0",
-		"micromatch": "4.0.8"
+		"micromatch": "4.0.8",
+		"yaml": "2.9.1"
 	},
 	"packageManager": "pnpm@12.28.0"
 }
