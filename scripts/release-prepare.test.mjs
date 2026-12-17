@@ -1,21 +1,13 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
-import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
+import { assertCurrentReleasePublished, openReleasePr, resolveTargetSha } from "./release-prepare.mjs";
 
-// Executes the real `open-pr` github-script from release-prepare.yml against a
-// mocked GitHub API, so the standing-release-PR lifecycle (create, refresh,
-// supersede) is tested as shipped instead of as a reimplementation.
-
-const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-const workflowPath = fileURLToPath(
-	new URL("../.github/workflows/release-prepare.yml", import.meta.url),
-);
-const nodeRequire = createRequire(import.meta.url);
+// Drives the standing-release-PR lifecycle (create, refresh, supersede) of the
+// open-pr job against a mocked GitHub API.
 
 const OWNER = "chhoumann";
 const REPO = "notetweet_obsidian";
@@ -40,37 +32,11 @@ const NOTES = [
 	"",
 ].join("\n");
 
-const originalCwd = process.cwd();
 const tempRoots = [];
 
 afterEach(async () => {
-	process.chdir(originalCwd);
 	await Promise.all(tempRoots.splice(0).map((root) => fs.rm(root, { recursive: true, force: true })));
 });
-
-async function loadOpenPrScript() {
-	const lines = (await fs.readFile(workflowPath, "utf8")).split("\n");
-	const stepIndex = lines.findIndex((line) =>
-		line.includes("- name: Create or refresh release branch and PR"));
-	assert.notEqual(stepIndex, -1, "open-pr step not found in release-prepare.yml");
-	const scriptIndex = lines.findIndex((line, index) =>
-		index > stepIndex && /^\s*script: \|\s*$/.test(line));
-	assert.notEqual(scriptIndex, -1, "script block not found after the open-pr step");
-	let indent = null;
-	const body = [];
-	for (const line of lines.slice(scriptIndex + 1)) {
-		if (!line.trim()) {
-			body.push("");
-			continue;
-		}
-		const leading = line.length - line.trimStart().length;
-		if (indent === null) indent = leading;
-		if (leading < indent) break;
-		body.push(line.slice(indent));
-	}
-	assert.ok(body.length > 0, "script block is empty");
-	return body.join("\n");
-}
 
 async function writeArtifact(version, baseSha, notes) {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "opw-open-pr-"));
@@ -92,7 +58,7 @@ async function writeArtifact(version, baseSha, notes) {
 		JSON.stringify({ schemaVersion: 1, version, baseSha, files: entries }),
 	);
 	await fs.writeFile(path.join(dir, "release-notes.md"), notes);
-	return root;
+	return dir;
 }
 
 function generatedCommit(version, baseSha) {
@@ -239,35 +205,28 @@ function createGithub(state) {
 }
 
 async function runOpenPrScript(state, { version, baseSha = MASTER_SHA, notes = NOTES, notesSha256 } = {}) {
-	const script = await loadOpenPrScript();
-	const root = await writeArtifact(version, baseSha, notes);
-	process.chdir(root);
-	const run = new AsyncFunction("github", "context", "core", "require", "process", script);
-	await run(
-		createGithub(state),
-		{ repo: { owner: OWNER, repo: REPO } },
-		{
+	await openReleasePr({
+		github: createGithub(state),
+		repo: { owner: OWNER, repo: REPO },
+		core: {
 			notice: (message) => state.notices.push(message),
 			warning: (message) => state.warnings.push(message),
-			setOutput: () => {},
 		},
-		nodeRequire,
-		{
-			env: {
-				BASE_SHA: baseSha,
-				VERSION: version,
-				NOTES_SHA256: notesSha256 ?? crypto.createHash("sha256").update(notes).digest("hex"),
-				RELEASE_FILES: JSON.stringify(RELEASE_FILES),
-				PLUGIN_NAME: PLUGIN,
-				DEFAULT_BRANCH,
-				APP_SLUG,
-				EXPECTED_APP_SLUG: APP_SLUG,
-			},
+		root: await writeArtifact(version, baseSha, notes),
+		inputs: {
+			baseSha,
+			version,
+			notesSha256: notesSha256 ?? crypto.createHash("sha256").update(notes).digest("hex"),
+			pluginName: PLUGIN,
+			defaultBranch: DEFAULT_BRANCH,
+			packageManager: "npm",
+			appSlug: APP_SLUG,
+			expectedAppSlug: APP_SLUG,
 		},
-	);
+	});
 }
 
-describe("release-prepare open-pr script", () => {
+describe("openReleasePr", () => {
 	it("opens a fresh release PR when none exists", async () => {
 		const state = createState({ branches: { [DEFAULT_BRANCH]: MASTER_SHA } });
 
@@ -413,5 +372,103 @@ describe("release-prepare open-pr script", () => {
 			state.pulls.some((pull) => pull.head.ref === "release/0.7.0" && pull.state === "open"),
 			"the new release PR should stand even when supersede fails loudly",
 		);
+	});
+});
+
+describe("openReleasePr preconditions", () => {
+	it("refuses a token minted for a different App before any API call", async () => {
+		const state = createState({ branches: { [DEFAULT_BRANCH]: MASTER_SHA } });
+		await assert.rejects(
+			openReleasePr({
+				github: createGithub(state),
+				repo: { owner: OWNER, repo: REPO },
+				core: { notice() {}, warning() {} },
+				root: await writeArtifact("0.7.0", MASTER_SHA, NOTES),
+				inputs: {
+					baseSha: MASTER_SHA, version: "0.7.0", notesSha256: "", pluginName: PLUGIN,
+					defaultBranch: DEFAULT_BRANCH, packageManager: "npm", appSlug: "other-bot", expectedAppSlug: APP_SLUG,
+				},
+			}),
+			/Minted App slug other-bot does not match release-bot-app-slug notetweet-release-bot/,
+		);
+		assert.deepEqual(state.log, []);
+	});
+
+	it("refuses to open a PR when the default branch moved after planning", async () => {
+		const state = createState({ branches: { [DEFAULT_BRANCH]: "9".repeat(40) } });
+		await assert.rejects(runOpenPrScript(state, { version: "0.7.0" }), /master moved from a{40} to 9{40}; rerun release planning\./);
+		assert.equal(state.pulls.length, 0);
+	});
+
+	it("explains a stray branch named release", async () => {
+		const state = createState({ branches: { [DEFAULT_BRANCH]: MASTER_SHA, release: MASTER_SHA } });
+		await assert.rejects(runOpenPrScript(state, { version: "0.7.0" }), /A branch named 'release' exists .* rerun release preparation\./);
+		assert.equal(state.pulls.length, 0);
+	});
+
+	it("rejects an artifact whose version file is a symlink", async () => {
+		const state = createState({ branches: { [DEFAULT_BRANCH]: MASTER_SHA } });
+		const github = createGithub(state);
+		const root = await writeArtifact("0.7.0", MASTER_SHA, NOTES);
+		const file = path.join(root, "manifest.json");
+		await fs.rename(file, `${file}.real`);
+		await fs.symlink(`${file}.real`, file);
+		await assert.rejects(
+			openReleasePr({
+				github, repo: { owner: OWNER, repo: REPO }, core: { notice() {}, warning() {} }, root,
+				inputs: {
+					baseSha: MASTER_SHA, version: "0.7.0", pluginName: PLUGIN, defaultBranch: DEFAULT_BRANCH,
+					notesSha256: crypto.createHash("sha256").update(NOTES).digest("hex"),
+					packageManager: "npm", appSlug: APP_SLUG, expectedAppSlug: APP_SLUG,
+				},
+			}),
+			/Invalid release artifact: manifest\.json/,
+		);
+	});
+
+	it("derives the version-file set from the package manager", async () => {
+		const state = createState({ branches: { [DEFAULT_BRANCH]: MASTER_SHA } });
+		const root = await writeArtifact("0.7.0", MASTER_SHA, NOTES);
+		await assert.rejects(
+			openReleasePr({
+				github: createGithub(state), repo: { owner: OWNER, repo: REPO }, core: { notice() {}, warning() {} }, root,
+				inputs: {
+					baseSha: MASTER_SHA, version: "0.7.0", pluginName: PLUGIN, defaultBranch: DEFAULT_BRANCH,
+					notesSha256: crypto.createHash("sha256").update(NOTES).digest("hex"),
+					packageManager: "pnpm", appSlug: APP_SLUG, expectedAppSlug: APP_SLUG,
+				},
+			}),
+			/Release artifact metadata has an invalid file list\./,
+		);
+	});
+});
+
+describe("plan job helpers", () => {
+	const repo = { owner: OWNER, repo: REPO };
+
+	it("resolves the target SHA from the input or the default-branch head", async () => {
+		const github = createGithub(createState({ branches: { [DEFAULT_BRANCH]: MASTER_SHA } }));
+		assert.equal(await resolveTargetSha({ github, repo, targetSha: "", defaultBranch: DEFAULT_BRANCH }), MASTER_SHA);
+		assert.equal(await resolveTargetSha({ github, repo, targetSha: "b".repeat(40), defaultBranch: DEFAULT_BRANCH }), "b".repeat(40));
+		await assert.rejects(
+			resolveTargetSha({ github, repo, targetSha: "HEAD~1", defaultBranch: DEFAULT_BRANCH }),
+			/target SHA must be a full lowercase commit SHA: HEAD~1/,
+		);
+	});
+
+	async function published(releases) {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "opw-current-"));
+		tempRoots.push(root);
+		await fs.writeFile(path.join(root, "package.json"), JSON.stringify({ version: "0.6.7" }));
+		const github = { rest: { repos: { listReleases: async () => ({ data: releases }) } }, paginate: async (fn, p) => (await fn(p)).data };
+		return assertCurrentReleasePublished({ github, repo, root });
+	}
+
+	it("requires exactly one published stable release for the current version", async () => {
+		const stable = { tag_name: "0.6.7", draft: false, prerelease: false, published_at: "2026-12-01T00:00:00Z" };
+		await published([stable, { ...stable, tag_name: "0.6.6" }]);
+		for (const releases of [[], [{ ...stable, draft: true }], [{ ...stable, prerelease: true }], [stable, stable]]) {
+			await assert.rejects(published(releases), /Current version 0\.6\.7 does not have exactly one published stable GitHub release/);
+		}
 	});
 });

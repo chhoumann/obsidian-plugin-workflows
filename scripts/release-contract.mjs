@@ -15,6 +15,85 @@ import { isDeepStrictEqual } from "node:util";
 
 const SEMVER_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const DEFAULT_ASSETS = ["main.js", "manifest.json"];
+const PAYLOAD_METADATA_FILES = ["release-assets.json", "release-context.json", "release-notes.md"];
+
+// Release identity: every stage derives branch names, titles and provenance
+// markers from these helpers, so prepare, validate and release cannot disagree.
+
+/** @param {unknown} value */
+export function isReleaseVersion(value) {
+	return typeof value === "string" && SEMVER_PATTERN.test(value);
+}
+
+/** @param {unknown} value @param {string} label */
+export function assertCommitSha(value, label) {
+	if (typeof value !== "string" || !/^[0-9a-f]{40}$/.test(value)) {
+		throw new Error(`${label} must be a full lowercase commit SHA: ${String(value)}`);
+	}
+	return value;
+}
+
+/** @param {unknown} value */
+export function assertPluginName(value) {
+	if (typeof value !== "string" || !/^[a-z0-9-]+$/.test(value)) {
+		throw new Error(`plugin-name must match [a-z0-9-]+: ${String(value)}`);
+	}
+	return value;
+}
+
+/** @param {unknown} value @param {string} label */
+export function assertPullNumber(value, label) {
+	const text = String(value);
+	if (!/^[1-9]\d*$/.test(text) || !Number.isSafeInteger(Number(text))) {
+		throw new Error(`${label} must be a positive PR number: ${text}`);
+	}
+	return Number(text);
+}
+
+/** @param {string} version */
+export function releaseTitle(version) {
+	return `release(version): Release ${version}`;
+}
+
+/** @param {string} version */
+export function releaseBranch(version) {
+	return `release/${version}`;
+}
+
+/** @param {string} version */
+export function recoveryBranch(version) {
+	return `release-run/${version}`;
+}
+
+/** @param {string} ref A head ref such as release/1.2.3. @returns {string | null} */
+export function releaseBranchVersion(ref) {
+	const version = typeof ref === "string" && ref.startsWith("release/") ? ref.slice(8) : "";
+	return isReleaseVersion(version) ? version : null;
+}
+
+/** @param {string} plugin @param {string} version @param {string} baseSha */
+export function releaseCommitMessage(plugin, version, baseSha) {
+	return `${releaseTitle(version)}\n\n${plugin}-release-commit schema=1 version=${version} base=${baseSha}`;
+}
+
+/** @param {string} plugin @param {string} version @param {string} baseSha */
+export function releasePrMarker(plugin, version, baseSha) {
+	return `<!-- ${plugin}-release-pr schema=1 version=${version} base=${baseSha} -->`;
+}
+
+/**
+ * Every provenance marker for this plugin and version in a PR body. The body
+ * also carries commit-derived notes, so callers require exactly one.
+ * @param {string} plugin @param {string} version @param {string} body
+ * @returns {string[]} The recorded base SHAs.
+ */
+export function releasePrMarkerBases(plugin, version, body) {
+	const pattern = new RegExp(
+		`<!-- ${plugin}-release-pr schema=1 version=${version.replaceAll(".", "\\.")} base=([0-9a-f]{40}) -->`,
+		"g",
+	);
+	return [...body.matchAll(pattern)].map((match) => match[1]);
+}
 
 /**
  * @param {{ packageManager?: string; assets?: string[] }} [input]
@@ -203,7 +282,7 @@ function assertSynchronizedVersion(packageJson, packageLock, manifest, config, l
 }
 
 /** @param {string} left @param {string} right */
-function compareVersions(left, right) {
+export function compareVersions(left, right) {
 	const leftParts = assertReleaseVersion(left).split(".").map(Number);
 	const rightParts = assertReleaseVersion(right).split(".").map(Number);
 	for (let index = 0; index < 3; index += 1) {
@@ -236,9 +315,7 @@ export function validateCurrentVersionFiles(root, config) {
 export function materializeVersionFiles(options) {
 	const config = options.config;
 	const version = assertReleaseVersion(options.version);
-	if (!/^[0-9a-f]{40}$/i.test(options.baseSha)) {
-		throw new Error(`Invalid base SHA: ${options.baseSha}`);
-	}
+	assertCommitSha(options.baseSha, "Base SHA");
 
 	const outputRoot = path.resolve(options.out);
 	fs.mkdirSync(outputRoot, { recursive: true });
@@ -301,7 +378,7 @@ export function materializeVersionFiles(options) {
 	}
 
 	const metadata = {
-		baseSha: options.baseSha.toLowerCase(),
+		baseSha: options.baseSha,
 		files,
 		schemaVersion: 1,
 		version,
@@ -485,10 +562,10 @@ export function validateReleasePr(input, config) {
 	if (input.baseRef !== (input.defaultBranch ?? "master")) {
 		throw new Error("Release PR base must be the default branch.");
 	}
-	if (input.branch !== `release/${version}`) {
+	if (input.branch !== releaseBranch(version)) {
 		throw new Error("Release PR branch/version mismatch.");
 	}
-	if (input.title !== `release(version): Release ${version}`) {
+	if (input.title !== releaseTitle(version)) {
 		throw new Error("Release PR title/version mismatch.");
 	}
 	if (typeof input.repository !== "string" || input.headRepository !== input.repository) {
@@ -502,7 +579,7 @@ export function validateReleasePr(input, config) {
  * (stage 2): PR shape, release version-file diff, and previous-tag history.
  * The workflow downloads the version files at the base, release, and previous
  * tag commits into three roots; this function is the single semantic model so
- * the inline workflow JS cannot drift from the contract.
+ * the workflow forensics cannot drift from the contract.
  * @param {{ prInput: unknown; baseRoot: string; candidateRoot: string; previousRoot: string; packageName: string; manifestId: string; config: ReturnType<typeof resolveReleaseConfig> }} options
  */
 export function validateMergedRelease(options) {
@@ -584,6 +661,87 @@ export function createArtifactManifest(options) {
 	return manifest;
 }
 
+/**
+ * @typedef {{ baseSha: string; prNumber: number; releaseSha: string; repository: string; version: string }} ReleaseIdentity
+ */
+
+/** @param {ReleaseIdentity} identity @returns {ReleaseIdentity} */
+function assertReleaseIdentity(identity) {
+	assertRecord(identity, "release identity");
+	if (typeof identity.repository !== "string" || !/^[^/\s]+\/[^/\s]+$/.test(identity.repository)) {
+		throw new Error(`Invalid release repository: ${String(identity.repository)}`);
+	}
+	return {
+		baseSha: assertCommitSha(identity.baseSha, "Base SHA"),
+		prNumber: assertPullNumber(identity.prNumber, "Release PR"),
+		releaseSha: assertCommitSha(identity.releaseSha, "Release SHA"),
+		repository: identity.repository,
+		schemaVersion: 1,
+		version: assertReleaseVersion(identity.version),
+	};
+}
+
+/**
+ * Records the validated release identity in the build payload, so attest and
+ * publish can bind the downloaded bytes to the run that resolved them.
+ * @param {{ output: string; identity: ReleaseIdentity }} options
+ */
+export function writeReleaseContext(options) {
+	const context = assertReleaseIdentity(options.identity);
+	writeJson(path.resolve(options.output), context);
+	return context;
+}
+
+/**
+ * Verifies a downloaded release payload before it is attested or published:
+ * exactly the configured assets plus the payload metadata, all regular files,
+ * a context equal to the validated identity, assets equal to their recorded
+ * digests, a plugin manifest naming this release, and non-empty notes.
+ * @param {{ root: string; identity: ReleaseIdentity; manifestId: string; config: ReturnType<typeof resolveReleaseConfig> }} options
+ */
+export function verifyReleasePayload(options) {
+	const root = path.resolve(options.root);
+	const expected = assertReleaseIdentity(options.identity);
+	const assetNames = [...options.config.assets].sort();
+	const entries = [...assetNames, ...PAYLOAD_METADATA_FILES].sort();
+	if (!isDeepStrictEqual(fs.readdirSync(root).sort(), entries)) {
+		throw new Error("Release payload contains unexpected or missing files.");
+	}
+	const read = (name) => readRegularFile(path.join(root, name));
+	for (const name of entries) read(name);
+
+	const context = JSON.parse(read("release-context.json").toString("utf8"));
+	if (!isDeepStrictEqual(context, expected)) {
+		throw new Error("Release context does not match the validated release identity.");
+	}
+	const manifest = JSON.parse(read("release-assets.json").toString("utf8"));
+	assertRecord(manifest, "release-assets.json");
+	if (
+		manifest.schemaVersion !== 1 ||
+		!Array.isArray(manifest.artifacts) ||
+		!isDeepStrictEqual(manifest.artifacts.map((entry) => entry?.name).sort(), assetNames)
+	) {
+		throw new Error("Release asset manifest is invalid.");
+	}
+	/** @type {Map<string, { contents: Buffer; sha256: string; size: number }>} */
+	const assets = new Map();
+	for (const entry of manifest.artifacts) {
+		const contents = read(entry.name);
+		const metadata = fileMetadata(contents);
+		if (entry.sha256 !== metadata.sha256 || entry.size !== metadata.size) {
+			throw new Error(`Release asset does not match its manifest: ${entry.name}`);
+		}
+		assets.set(entry.name, { contents, ...metadata });
+	}
+	const pluginManifest = JSON.parse(read("manifest.json").toString("utf8"));
+	if (pluginManifest?.id !== options.manifestId || pluginManifest?.version !== expected.version) {
+		throw new Error("Plugin manifest identity does not match the expected release.");
+	}
+	const notes = read("release-notes.md").toString("utf8");
+	if (!notes.trim()) throw new Error("Release notes are empty.");
+	return { assets, notes };
+}
+
 /** @param {string[]} argv */
 function parseOptions(argv) {
 	const command = argv[0];
@@ -613,6 +771,17 @@ function configFromOptions(options) {
 		assets: options.assets ? options.assets.split(",") : undefined,
 		packageManager: options["package-manager"],
 	});
+}
+
+/** @param {Record<string, string>} options @returns {ReleaseIdentity} */
+function identityFromOptions(options) {
+	return {
+		baseSha: requiredOption(options, "base-sha"),
+		prNumber: Number(requiredOption(options, "pr-number")),
+		releaseSha: requiredOption(options, "release-sha"),
+		repository: requiredOption(options, "repository"),
+		version: requiredOption(options, "version"),
+	};
 }
 
 async function main() {
@@ -668,6 +837,19 @@ async function main() {
 			output: requiredOption(options, "output"),
 			root: requiredOption(options, "root"),
 		});
+	} else if (command === "release-context") {
+		result = writeReleaseContext({
+			identity: identityFromOptions(options),
+			output: requiredOption(options, "output"),
+		});
+	} else if (command === "verify-payload") {
+		const payload = verifyReleasePayload({
+			config: configFromOptions(options),
+			identity: identityFromOptions(options),
+			manifestId: requiredOption(options, "manifest-id"),
+			root: requiredOption(options, "root"),
+		});
+		result = { assets: [...payload.assets.keys()].sort() };
 	} else {
 		throw new Error(`Unknown release-contract command: ${String(command)}`);
 	}

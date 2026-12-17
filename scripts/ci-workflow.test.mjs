@@ -1,25 +1,21 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { it } from "node:test";
-import { fileURLToPath } from "node:url";
+import { findStep, loadWorkflow, runStep, toolkitRoot as toolkit } from "./test-support/workflows.mjs";
 
 // Runs the shipped release-history step of ci.yml against real git histories,
 // the way a pull_request run sees them after a full-depth checkout.
 
-const toolkit = fileURLToPath(new URL("../", import.meta.url));
-const workflow = fs.readFileSync(path.join(toolkit, ".github/workflows/ci.yml"), "utf8");
+const { workflow } = loadWorkflow(".github/workflows/ci.yml");
 const fixture = path.join(toolkit, "scripts/fixtures/notetweet-0.7.2");
 const releasedManifest = JSON.parse(fs.readFileSync(path.join(fixture, "manifest.json"), "utf8"));
 const releasedVersions = JSON.parse(fs.readFileSync(path.join(fixture, "versions.json"), "utf8"));
 
 function runHistoryCheck(cwd) {
-	const name = "Check versions.json against the last release";
-	const step = workflow.split(`- name: ${name}\n`)[1]?.split("- name: ")[0];
-	const script = step?.split("run: |\n")[1]?.match(/^(?: {18}.*\n|\n)+/)?.[0];
-	assert.ok(script, `ci.yml has no "${name}" step`);
+	const step = findStep(workflow, "Check versions.json against the last release");
 	// The step moves the sparse toolkit checkout out of the caller's workspace.
 	fs.mkdirSync(path.join(cwd, ".release-toolkit/scripts"), { recursive: true });
 	fs.copyFileSync(
@@ -28,11 +24,7 @@ function runHistoryCheck(cwd) {
 	);
 	const runnerTemp = fs.mkdtempSync(path.join(os.tmpdir(), "opw-ci-temp-"));
 	try {
-		const result = spawnSync("bash", ["-eo", "pipefail", "-c", script.replace(/^ {18}/gm, "")], {
-			cwd, encoding: "utf8", env: { ...process.env, RUNNER_TEMP: runnerTemp },
-		});
-		assert.ifError(result.error);
-		return result;
+		return runStep(step, cwd, { RUNNER_TEMP: runnerTemp });
 	} finally {
 		fs.rmSync(path.join(cwd, ".release-toolkit"), { recursive: true, force: true });
 		fs.rmSync(runnerTemp, { recursive: true, force: true });

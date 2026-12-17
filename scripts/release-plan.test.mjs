@@ -1,14 +1,17 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
 	DEFAULT_RELEASE_RULES,
 	calculateReleasePlan,
+	checkTitle,
 	incrementVersion,
 	parseReleasePolicy,
+	repositoryLinks,
 } from "./release-plan.mjs";
 
 const tempRoots = [];
@@ -120,6 +123,10 @@ describe("release plan", () => {
 			"3.0.0",
 		],
 		["build(deps): update Vite", "patch", "2.17.4"],
+		["feat!: replace the public API", "major", "3.0.0"],
+		["fix!: drop the legacy setting", "major", "3.0.0"],
+		["feat(api)!: replace the public API", "major", "3.0.0"],
+		["fix: replace\n\nBREAKING-CHANGE: migrate", "major", "3.0.0"],
 	];
 	for (const [message, type, version] of bumpCases) {
 		it(`plans "${message.split("\n")[0]}" as a ${type} release`, async () => {
@@ -243,9 +250,22 @@ describe("release plan", () => {
 		assert.deepEqual(parseReleasePolicy('[{ "breaking": true, "release": "major" }]'), [
 			{ breaking: true, release: "major" },
 		]);
-		assert.deepEqual(parseReleasePolicy('[{ "revert": false, "release": "patch" }]'), [
-			{ revert: false, release: "patch" },
+		assert.deepEqual(parseReleasePolicy('[{ "revert": true, "release": "patch" }]'), [
+			{ revert: true, release: "patch" },
 		]);
+		// A false flag imposes no condition, so it would match every commit.
+		assert.throws(
+			() => parseReleasePolicy('[{ "breaking": false, "release": "major" }]'),
+			/index 0 must set breaking to true/,
+		);
+		assert.throws(
+			() => parseReleasePolicy('[{ "revert": false, "release": "patch" }]'),
+			/index 0 must set revert to true/,
+		);
+		assert.throws(
+			() => parseReleasePolicy('[{ "type": true, "release": "patch" }]'),
+			/index 0 must set type to a non-empty string/,
+		);
 		assert.throws(() => parseReleasePolicy("not json"), /must be valid JSON/);
 		assert.throws(() => parseReleasePolicy('{ "type": "ci" }'), /must be an array/);
 		assert.throws(() => parseReleasePolicy('[{ "type": "ci" }]'), /index 0 must declare a release outcome/);
@@ -255,11 +275,11 @@ describe("release plan", () => {
 		);
 		assert.throws(
 			() => parseReleasePolicy('[{ "type": 3, "release": "patch" }]'),
-			/index 0 must set type to a non-empty string or boolean/,
+			/index 0 must set type to a non-empty string/,
 		);
 		assert.throws(
 			() => parseReleasePolicy('[{ "type": "", "release": "patch" }]'),
-			/index 0 must set type to a non-empty string or boolean/,
+			/index 0 must set type to a non-empty string/,
 		);
 		assert.throws(
 			() => parseReleasePolicy('[{ "release": "patch" }]'),
@@ -279,8 +299,9 @@ describe("v5 release policy", () => {
 		["empty list keeps perf", "perf: tune", [], "patch"],
 		["uppercase fix", "FIX: retry", [], "patch"],
 		["uppercase feature", "FEAT: add", [], "minor"],
-		["bang alone", "feat!: replace", [], false],
-		["hyphenated footer", "feat: replace\n\nBREAKING-CHANGE: migrate", [], "minor"],
+		["bang alone", "feat!: replace", [], "major"],
+		["bang on a hidden type", "chore!: drop Node 20", [], "major"],
+		["hyphenated footer", "feat: replace\n\nBREAKING-CHANGE: migrate", [], "major"],
 		["breaking footer", "fix: replace\n\nBREAKING CHANGE: migrate", [], "major"],
 		["custom beats breaking", "feat: replace\n\nBREAKING CHANGE: migrate", [patch], "patch"],
 		["false after patch", "feat: add", [patch, skip], false],
@@ -296,9 +317,8 @@ describe("v5 release policy", () => {
 		["glob excludes path separator", "feat(a/b): add", [{ scope: "*", release: false }], "minor"],
 		["globstar includes paths", "feat(a/b): add", [{ scope: "**", release: false }], false],
 		["breaking only", "docs: change\n\nBREAKING CHANGE: stop", [{ breaking: true, release: false }], false],
-		["false flags impose no condition", "fix: change\n\nBREAKING CHANGE: stop", [
-			{ breaking: false, revert: false, release: "minor" },
-		], "minor"],
+		["breaking rule ignores plain commits", "docs: change", [{ breaking: true, release: "major" }], false],
+		["custom bang rule", "fix(api)!: drop", [{ breaking: true, scope: "api", release: "minor" }], "minor"],
 		["unpaired revert", 'Revert "fix: hi"\n\nThis reverts commit abcdef0.', [], "patch"],
 		["revert rule", 'Revert "fix: hi"\n\nThis reverts commit abcdef0.', [{ revert: true, release: false }], false],
 	];
@@ -328,17 +348,20 @@ describe("v5 release policy", () => {
 		});
 		const repo = "https://github.com/chhoumann/PodNotes";
 		assert.equal(plan.notes,
-			`## [2.17.4](${repo}/compare/2.17.3...2.17.4) (2024-03-04)\n\n\n` +
+			`## [2.17.4](${repo}/compare/2.17.3...2.17.4) (2024-03-04)\n\n` +
 			`### Bug Fixes\n\n* retry ([${hash.slice(0, 7)}](${repo}/commit/${hash}))\n`);
 	});
 });
 
-describe("v5 Markdown bytes", () => {
+describe("Markdown bytes", () => {
 	for (const url of [
 		"https://github.com/chhoumann/PodNotes.git",
 		"git+https://github.com/chhoumann/PodNotes",
 		"git@github.com:chhoumann/PodNotes.git",
 		"ssh://git@github.com:2222/chhoumann/PodNotes.git",
+		"github.com:chhoumann/PodNotes.git",
+		"github:chhoumann/PodNotes",
+		"chhoumann/PodNotes",
 	]) {
 		it(`renders sorted sections, links and final LF for ${url}`, async () => {
 			const root = await releaseRepository("npm");
@@ -355,23 +378,20 @@ describe("v5 Markdown bytes", () => {
 			const add = entry("feat(a): add\n\nBREAKING CHANGE: migrate");
 			const play = entry("feat(z): play #42 for @alice");
 			const plan = await calculateReleasePlan({ cwd: root });
-			assert.equal(plan.notes, `# [3.0.0](${repo}/compare/2.17.3...3.0.0) (2024-03-04)
+			assert.equal(plan.notes, `## [3.0.0](${repo}/compare/2.17.3...3.0.0) (2024-03-04)
 
+### ⚠ BREAKING CHANGES
 
-### Bug Fixes
-
-* **a:** retry ${fix}, closes [#1](${repo}/issues/1) [#2](${repo}/issues/2)
-
+* **a:** migrate
 
 ### Features
 
 * **a:** add ${add}
 * **z:** play [#42](${repo}/issues/42) for [@alice](https://github.com/alice) ${play}
 
+### Bug Fixes
 
-### BREAKING CHANGES
-
-* **a:** migrate
+* **a:** retry ${fix}, closes [#1](${repo}/issues/1) [gh-2](${repo}/issues/2)
 `);
 		});
 	}
@@ -393,5 +413,107 @@ describe("v5 Markdown bytes", () => {
 			"scripts/release-plan.mjs", "--cwd", root, "--expected-version", "2.17.4",
 			"--release-policy", "[]",
 		], { stdio: "pipe" }), /Release plan version is none, expected 2.17.4/);
+	});
+});
+
+describe("check-title", () => {
+	const script = fileURLToPath(new URL("./release-plan.mjs", import.meta.url));
+	const cli = (args) => spawnSync(process.execPath, [script, ...args], { encoding: "utf8" });
+
+	// Each title is checked by the PR-title gate, then squash-merged and planned:
+	// the gate's verdict and the planner's bump must agree.
+	const valid = [
+		["feat!: replace the public API", "feat", true, "major"],
+		["fix!: drop the legacy setting", "fix", true, "major"],
+		["feat(api)!: replace the public API", "feat", true, "major"],
+		["chore!: drop Node 20", "chore", true, "major"],
+		["feat: add chapter navigation", "feat", false, "minor"],
+		["feat(ui): add chapter navigation", "feat", false, "minor"],
+		["fix: correct playback", "fix", false, "patch"],
+		["perf: cache feeds", "perf", false, "patch"],
+		["build(deps): update Vite", "build", false, "patch"],
+		["chore: modernize tooling", "chore", false, false],
+		["docs: clarify installation", "docs", false, false],
+		["revert: undo the cache", "revert", false, false],
+	];
+	for (const [title, type, breaking, release] of valid) {
+		it(`accepts "${title}" and plans it as ${release || "no release"}`, async () => {
+			const checked = cli(["check-title", "--title", title]);
+			assert.equal(checked.status, 0, checked.stderr);
+			assert.deepEqual(JSON.parse(checked.stdout), {
+				breaking, release, scope: /\((.*)\)/.exec(title)?.[1] ?? null, type,
+			});
+			const root = await releaseRepository("npm");
+			commit(root, title);
+			const planned = cli(["--cwd", root]);
+			assert.equal(planned.status, 0, planned.stderr);
+			const plan = JSON.parse(planned.stdout);
+			assert.equal(plan.release && plan.releaseType, release);
+		});
+	}
+
+	const invalid = [
+		["feat:add chapter navigation", "missing space"],
+		["feat!:add chapter navigation", "missing space after bang"],
+		["Feat: add chapter navigation", "capitalized type"],
+		["feat : add chapter navigation", "space before colon"],
+		["feat(ui: add chapter navigation", "unclosed scope"],
+		["feature: add chapter navigation", "type outside the allowed list"],
+		["feat: ", "empty subject"],
+		["add chapter navigation", "no type"],
+		["BREAKING CHANGE: replace the API", "footer as a title"],
+		["feat: add\n\nBREAKING CHANGE: migrate", "multi-line title"],
+		["", "empty title"],
+	];
+	for (const [title, label] of invalid) {
+		it(`rejects a ${label} and never plans a release from it`, async () => {
+			const checked = cli(["check-title", "--title", title]);
+			assert.equal(checked.status, 1);
+			assert.equal(checked.stdout, "");
+			assert.match(checked.stderr, /^PR title is not a Conventional Commit header \(<type>\[\(scope\)\]\[!\]: <subject>\)\. Allowed types: feat, fix,/);
+			assert.ok(!checked.stderr.includes(title || "\0"), "the error must not echo the title");
+			if (!title || title.includes("\n")) return;
+			const root = await releaseRepository("npm");
+			commit(root, title);
+			assert.equal((await calculateReleasePlan({ cwd: root })).release, false);
+		});
+	}
+
+	it("raises a squash body's BREAKING CHANGE footer above the title's bump", async () => {
+		assert.equal(checkTitle("feat: replace the public API").release, "minor");
+		const root = await releaseRepository("npm");
+		commit(root, "feat: replace the public API\n\nBREAKING CHANGE: consumers must migrate");
+		assert.equal((await calculateReleasePlan({ cwd: root })).releaseType, "major");
+	});
+
+	it("honors custom types and release policies", () => {
+		const types = cli(["check-title", "--title", "deps: bump", "--types", "feat\ndeps, fix\n"]);
+		assert.equal(types.status, 0, types.stderr);
+		assert.equal(JSON.parse(types.stdout).release, false);
+		const rejected = cli(["check-title", "--title", "docs: typo", "--types", "feat,fix"]);
+		assert.match(rejected.stderr, /Allowed types: feat, fix\./);
+		assert.deepEqual(
+			checkTitle("ci: pin actions", { releaseRules: [{ type: "ci", release: "patch" }] }).release,
+			"patch",
+		);
+		assert.throws(() => checkTitle("feat: x", { types: [] }), /non-empty list of words/);
+		assert.equal(cli(["check-title"]).stderr, "Missing --title.\n");
+	});
+});
+
+describe("repository links", () => {
+	for (const url of ["gitlab:chhoumann/PodNotes", "bitbucket:chhoumann/PodNotes", "PodNotes", "https://github.com/chhoumann"]) {
+		it(`rejects ${url} instead of writing broken links`, () => {
+			assert.throws(() => repositoryLinks(url), /Unsupported package\.json repository/);
+		});
+	}
+
+	it("keeps a non-default HTTP port and drops an SSH one", () => {
+		assert.deepEqual(repositoryLinks("http://git.example.test:8080/team/plugin.git"), {
+			host: "http://git.example.test:8080", owner: "team", repository: "plugin",
+		});
+		assert.deepEqual(repositoryLinks("git@git.example.test:team/plugin.git"), {
+			host: "https://git.example.test", owner: "team", repository: "plugin",
+		});
 	});
 });

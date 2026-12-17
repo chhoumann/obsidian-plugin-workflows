@@ -126,6 +126,19 @@ jobs:
               with:
                   egress-policy: audit
 
+            - name: Checkout release toolkit
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  # The reusable workflow's own commit: toolkit scripts always come
+                  # from exactly the ref the caller pinned in `uses:`.
+                  repository: ${{ job.workflow_repository }}
+                  ref: ${{ job.workflow_sha }}
+                  path: .release-toolkit
+                  persist-credentials: false
+
+            - name: Move release toolkit out of the workspace
+              run: mv .release-toolkit "$RUNNER_TEMP/release-toolkit"
+
             - name: Validate merged release PR provenance
               id: resolve
               uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -140,153 +153,22 @@ jobs:
                   EVENT_SHA: ${{ github.sha }}
               with:
                   script: |
-                      // Bounded retry for read-only forensic calls: a transient 5xx from the
-                      // API must not abandon a release the maintainer already merged.
-                      async function retryRead(thunk) {
-                        let lastError;
-                        for (let attempt = 0; attempt < 4; attempt += 1) {
-                          try {
-                            return await thunk();
-                          } catch (error) {
-                            const status = error?.status ?? 0;
-                            if (status < 500 || status > 599) throw error;
-                            lastError = error;
-                            if (attempt < 3) {
-                              await new Promise((resolve) => setTimeout(resolve, 1000 * (attempt + 1)));
-                            }
-                          }
-                        }
-                        throw lastError;
-                      }
-
-                      const plugin = process.env.PLUGIN_NAME;
-                      if (!/^[a-z0-9-]+$/.test(plugin)) {
-                        throw new Error(`plugin-name must match [a-z0-9-]+: ${plugin}`);
-                      }
-                      const defaultBranch = process.env.DEFAULT_BRANCH;
-                      if (!['npm', 'pnpm'].includes(process.env.PACKAGE_MANAGER)) {
-                        throw new Error('Expected npm or pnpm.');
-                      }
-                      const hasLock = process.env.PACKAGE_MANAGER === 'npm';
-                      const botLogin = `${process.env.BOT_APP_SLUG}[bot]`;
-                      const expectedFiles = hasLock
-                        ? ['manifest.json', 'package-lock.json', 'package.json', 'versions.json']
-                        : ['manifest.json', 'package.json', 'versions.json'];
-                      const { owner, repo } = context.repo;
-                      const repository = `${owner}/${repo}`;
-                      const mergerLogin = process.env.MERGER_LOGIN || owner;
-                      const rawNumber = process.env.DISPATCH_PR;
-                      if (!/^[1-9]\d*$/.test(rawNumber)) throw new Error('release-pr must be a positive PR number.');
-
-                      const pullNumber = Number(rawNumber);
-                      const { data: pull } = await retryRead(() =>
-                        github.rest.pulls.get({ owner, repo, pull_number: pullNumber }));
-                      if (!pull.merged || pull.state !== 'closed' || !pull.merged_at || !pull.merge_commit_sha) {
-                        throw new Error(`PR #${pullNumber} is not merged.`);
-                      }
-                      if (pull.user?.login !== botLogin) {
-                        throw new Error(`PR #${pullNumber} was not created by ${botLogin}.`);
-                      }
-                      if (pull.merged_by?.login !== mergerLogin) {
-                        throw new Error(`PR #${pullNumber} was not merged by ${mergerLogin}.`);
-                      }
-                      if (pull.base.ref !== defaultBranch || pull.head.repo?.full_name !== repository) {
-                        throw new Error(`PR #${pullNumber} has invalid base or repository provenance.`);
-                      }
-                      const branchMatch = /^release\/((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$/.exec(pull.head.ref);
-                      if (!branchMatch) throw new Error(`PR #${pullNumber} does not use a valid release branch.`);
-                      const version = branchMatch[1];
-                      const title = `release(version): Release ${version}`;
-                      if (pull.title !== title) throw new Error(`PR #${pullNumber} title does not match ${version}.`);
-
-                      // The body also carries commit-derived release notes, so provenance
-                      // binds to exactly one marker: ambiguity fails loudly.
-                      const markerPattern = new RegExp(
-                        `<!-- ${plugin}-release-pr schema=1 version=${version.replaceAll('.', '\\.')}` +
-                        ' base=([0-9a-f]{40}) -->',
-                        'g',
-                      );
-                      const markers = [...(pull.body || '').matchAll(markerPattern)];
-                      if (markers.length !== 1) {
-                        throw new Error(`PR #${pullNumber} must carry exactly one valid release provenance marker.`);
-                      }
-                      const baseSha = markers[0][1];
-
-                      const files = await retryRead(() => github.paginate(github.rest.pulls.listFiles, {
-                        owner,
-                        repo,
-                        pull_number: pullNumber,
-                        per_page: 100,
-                      }));
-                      const changedFiles = files.map((file) => file.filename).sort();
-                      if (JSON.stringify(changedFiles) !== JSON.stringify(expectedFiles)) {
-                        throw new Error(`PR #${pullNumber} must change exactly the synchronized version files.`);
-                      }
-
-                      const headCommit = await retryRead(() =>
-                        github.rest.git.getCommit({ owner, repo, commit_sha: pull.head.sha }));
-                      if (headCommit.data.parents.length !== 1 || headCommit.data.parents[0].sha !== baseSha) {
-                        throw new Error(`PR #${pullNumber} head does not descend directly from its recorded base.`);
-                      }
-                      if (headCommit.data.message.trim() !==
-                          `${title}\n\n${plugin}-release-commit schema=1 version=${version} base=${baseSha}`) {
-                        throw new Error(`PR #${pullNumber} head commit message is invalid.`);
-                      }
-
-                      const releaseSha = pull.merge_commit_sha;
-                      const releaseCommit = await retryRead(() =>
-                        github.rest.git.getCommit({ owner, repo, commit_sha: releaseSha }));
-                      if (releaseCommit.data.parents.length !== 1 || releaseCommit.data.parents[0].sha !== baseSha) {
-                        throw new Error(`PR #${pullNumber} was not squash-merged directly onto its recorded base.`);
-                      }
-                      // GitHub's "Default to pull request title" squash setting omits the
-                      // " (#N)" suffix; both subjects are generated, so both are accepted.
-                      const mergeSubject = releaseCommit.data.message.split('\n', 1)[0];
-                      if (mergeSubject !== title && mergeSubject !== `${title} (#${pullNumber})`) {
-                        throw new Error(`PR #${pullNumber} merge commit message is invalid.`);
-                      }
-                      if (releaseCommit.data.tree.sha !== headCommit.data.tree.sha) {
-                        throw new Error(`PR #${pullNumber} merge tree does not match its validated head tree.`);
-                      }
-
-                      const exactSourceRefs = [
-                        `refs/heads/release-run/${version}`,
-                        `refs/tags/${version}`,
-                      ];
-                      const sourceRef = process.env.EVENT_REF;
-                      const branchHead = await retryRead(() =>
-                        github.rest.git.getRef({ owner, repo, ref: `heads/${defaultBranch}` }));
-                      const exactReleaseSource =
-                        exactSourceRefs.includes(sourceRef) && process.env.EVENT_SHA === releaseSha;
-                      const trustedBranchRecovery =
-                        sourceRef === `refs/heads/${defaultBranch}` &&
-                        process.env.EVENT_SHA === branchHead.data.object.sha;
-                      if (!exactReleaseSource && !trustedBranchRecovery) {
-                        throw new Error(
-                          `Release workflow must run from an exact release ref at ${releaseSha} or the ` +
-                          `current protected ${defaultBranch} for workflow recovery; got ${sourceRef} at ` +
-                          `${process.env.EVENT_SHA}.`,
-                        );
-                      }
-
-                      const comparison = await retryRead(() => github.rest.repos.compareCommitsWithBasehead({
-                        owner,
-                        repo,
-                        basehead: `${releaseSha}...${branchHead.data.object.sha}`,
-                      }));
-                      if (!['ahead', 'identical'].includes(comparison.data.status) ||
-                          comparison.data.merge_base_commit.sha !== releaseSha) {
-                        throw new Error(`Release commit ${releaseSha} is not on current ${defaultBranch}.`);
-                      }
-
-                      core.setOutput('artifact-name', `release-payload-${releaseSha}`);
-                      core.setOutput('base-sha', baseSha);
-                      core.setOutput('release-sha', releaseSha);
-                      core.setOutput('pr-number', String(pullNumber));
-                      core.setOutput('source-ref', sourceRef);
-                      core.setOutput('source-sha', process.env.EVENT_SHA);
-                      core.setOutput('version', version);
-                      core.notice(`Validated release PR #${pullNumber} for ${version} at ${releaseSha}.`);
+                      const { env } = process;
+                      const { resolveRelease } = await import(`${env.RUNNER_TEMP}/release-toolkit/scripts/release-forensics.mjs`);
+                      await resolveRelease({
+                        github,
+                        repo: context.repo,
+                        core,
+                        inputs: {
+                          releasePr: env.DISPATCH_PR,
+                          pluginName: env.PLUGIN_NAME,
+                          defaultBranch: env.DEFAULT_BRANCH,
+                          packageManager: env.PACKAGE_MANAGER,
+                          botAppSlug: env.BOT_APP_SLUG,
+                          mergerLogin: env.MERGER_LOGIN,
+                        },
+                        event: { ref: env.EVENT_REF, sha: env.EVENT_SHA },
+                      });
 
     build:
         name: Build and verify
@@ -331,8 +213,20 @@ jobs:
                   # Release jobs never restore a dependency cache another run could have written.
                   package-manager-cache: false
 
-            - name: Install toolkit dependencies
-              run: pnpm --dir .release-toolkit install --frozen-lockfile --ignore-scripts
+            # The caller's install, build and verify commands run later in this
+            # job. The toolkit leaves the release tree before they run, so no repo
+            # tooling (formatters, git clean, build globs) sees it, and its digest
+            # is recorded as a step output, which no later step can rewrite. The
+            # toolkit is re-hashed after the caller's commands, before its next use.
+            - name: Install and seal release toolkit
+              id: toolkit
+              run: |
+                  mv .release-toolkit "$RUNNER_TEMP/release-toolkit"
+                  TOOLKIT="$RUNNER_TEMP/release-toolkit"
+                  pnpm --dir "$TOOLKIT" install --frozen-lockfile --ignore-scripts
+                  chmod -R a-w "$TOOLKIT"
+                  toolkit_digest() { (cd "$1" && find . -printf '%y %m %p -> %l\n' | LC_ALL=C sort && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) | sha256sum | cut -d' ' -f1; }
+                  echo "digest=$(toolkit_digest "$TOOLKIT")" >> "$GITHUB_OUTPUT"
 
             - name: Validate release commit and version-file diff
               env:
@@ -349,7 +243,7 @@ jobs:
 
                   # Byte-order (C locale) sort on both sides: git orders its diff
                   # bytewise, so a locale-sensitive sort here would spuriously mismatch.
-                  RELEASE_FILES="$(node .release-toolkit/scripts/release-contract.mjs files --package-manager "$PACKAGE_MANAGER" | jq -r '.files[]' | LC_ALL=C sort)"
+                  RELEASE_FILES="$(node "$RUNNER_TEMP/release-toolkit/scripts/release-contract.mjs" files --package-manager "$PACKAGE_MANAGER" | jq -r '.files[]' | LC_ALL=C sort)"
                   BASE_ROOT="$RUNNER_TEMP/release-base"
                   mkdir "$BASE_ROOT"
                   EXPECTED_DIFF=""
@@ -362,7 +256,7 @@ jobs:
                   ACTUAL_DIFF="$(git diff --name-status --no-renames "$BASE_SHA" "$RELEASE_SHA" | LC_ALL=C sort)"
                   test "$ACTUAL_DIFF" = "$EXPECTED_DIFF"
 
-                  node .release-toolkit/scripts/release-contract.mjs validate-files \
+                  node "$RUNNER_TEMP/release-toolkit/scripts/release-contract.mjs" validate-files \
                     --base-root "$BASE_ROOT" \
                     --candidate-root . \
                     --version "$VERSION" \
@@ -379,7 +273,7 @@ jobs:
                   if [ -n "$RELEASE_POLICY" ]; then
                       POLICY_ARGS+=(--release-policy "$RELEASE_POLICY")
                   fi
-                  node .release-toolkit/scripts/release-plan.mjs \
+                  node "$RUNNER_TEMP/release-toolkit/scripts/release-plan.mjs" \
                     --cwd . \
                     --package-manager "$PACKAGE_MANAGER" \
                     "${POLICY_ARGS[@]}" \
@@ -403,7 +297,7 @@ jobs:
                   git show "$PREV_VERSION:manifest.json" > "$PREV_ROOT/manifest.json"
                   git show "$PREV_VERSION:versions.json" > "$PREV_ROOT/versions.json"
                   # release-base was materialized from the base commit in the diff step above.
-                  node .release-toolkit/scripts/release-contract.mjs validate-previous-tag \
+                  node "$RUNNER_TEMP/release-toolkit/scripts/release-contract.mjs" validate-previous-tag \
                     --previous-root "$PREV_ROOT" \
                     --base-root "$RUNNER_TEMP/release-base" \
                     --package-manager "$PACKAGE_MANAGER"
@@ -451,6 +345,16 @@ jobs:
                       bash -eo pipefail -c -- "$cmd" </dev/null
                   done <<< "$VERIFY_COMMANDS"
 
+            - name: Verify sealed release toolkit
+              env:
+                  TOOLKIT_DIGEST: ${{ steps.toolkit.outputs.digest }}
+              run: |
+                  toolkit_digest() { (cd "$1" && find . -printf '%y %m %p -> %l\n' | LC_ALL=C sort && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) | sha256sum | cut -d' ' -f1; }
+                  if [ "$(toolkit_digest "$RUNNER_TEMP/release-toolkit")" != "$TOOLKIT_DIGEST" ]; then
+                      echo "::error::The release toolkit changed while the caller's commands ran."
+                      exit 1
+                  fi
+
             - name: Revalidate clean release tree
               env:
                   VERSION: ${{ needs.resolve.outputs.version }}
@@ -458,7 +362,7 @@ jobs:
               run: |
                   git diff --exit-code
                   git diff --cached --exit-code
-                  node .release-toolkit/scripts/release-contract.mjs validate-files \
+                  node "$RUNNER_TEMP/release-toolkit/scripts/release-contract.mjs" validate-files \
                     --base-root "$RUNNER_TEMP/release-base" \
                     --candidate-root . \
                     --version "$VERSION" \
@@ -474,6 +378,7 @@ jobs:
                   VERSION: ${{ needs.resolve.outputs.version }}
                   RELEASE_ASSETS: ${{ inputs.release-assets }}
               run: |
+                  TOOLKIT="$RUNNER_TEMP/release-toolkit"
                   PAYLOAD="$RUNNER_TEMP/release-payload"
                   mkdir "$PAYLOAD"
                   NOTES="$RUNNER_TEMP/release-notes.md"
@@ -481,7 +386,7 @@ jobs:
                   test ! -L "$NOTES"
                   # Hash regular files at the source. Attestation rechecks the copied bytes.
                   ASSET_CSV="$(jq -er 'join(",")' <<< "$RELEASE_ASSETS")"
-                  node .release-toolkit/scripts/release-contract.mjs manifest \
+                  node "$TOOLKIT/scripts/release-contract.mjs" manifest \
                     --root . \
                     --artifacts "$ASSET_CSV" \
                     --output "$PAYLOAD/release-assets.json" \
@@ -491,24 +396,13 @@ jobs:
                   done
                   cp -P -- "$NOTES" "$PAYLOAD/release-notes.md"
                   test "$(sha256sum "$PAYLOAD/release-notes.md" | cut -d' ' -f1)" = "$NOTES_SHA256"
-                  node --input-type=module - <<'NODE'
-                  import fs from 'node:fs';
-                  import path from 'node:path';
-
-                  const context = {
-                    baseSha: process.env.BASE_SHA,
-                    prNumber: Number(process.env.PR_NUMBER),
-                    releaseSha: process.env.RELEASE_SHA,
-                    repository: process.env.GITHUB_REPOSITORY,
-                    schemaVersion: 1,
-                    version: process.env.VERSION,
-                  };
-                  fs.writeFileSync(
-                    path.join(process.env.RUNNER_TEMP, 'release-payload', 'release-context.json'),
-                    `${JSON.stringify(context, null, 2)}\n`,
-                    { flag: 'wx' },
-                  );
-                  NODE
+                  node "$TOOLKIT/scripts/release-contract.mjs" release-context \
+                    --output "$PAYLOAD/release-context.json" \
+                    --base-sha "$BASE_SHA" \
+                    --pr-number "$PR_NUMBER" \
+                    --release-sha "$RELEASE_SHA" \
+                    --repository "$GITHUB_REPOSITORY" \
+                    --version "$VERSION"
 
             - name: Upload verified build payload
               uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -530,6 +424,19 @@ jobs:
               with:
                   egress-policy: audit
 
+            - name: Checkout release toolkit
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  # The reusable workflow's own commit: toolkit scripts always come
+                  # from exactly the ref the caller pinned in `uses:`.
+                  repository: ${{ job.workflow_repository }}
+                  ref: ${{ job.workflow_sha }}
+                  path: .release-toolkit
+                  persist-credentials: false
+
+            - name: Move release toolkit out of the workspace
+              run: mv .release-toolkit "$RUNNER_TEMP/release-toolkit"
+
             - name: Create or verify exact release tag
               uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
               env:
@@ -537,87 +444,15 @@ jobs:
                   VERSION: ${{ needs.resolve.outputs.version }}
               with:
                   script: |
-                      const releaseSha = process.env.RELEASE_SHA;
-                      const version = process.env.VERSION;
-                      if (!/^[0-9a-f]{40}$/.test(releaseSha) ||
-                          !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version)) {
-                        throw new Error('Invalid release tag identity.');
-                      }
-                      const { owner, repo } = context.repo;
-
-                      function compareVersions(left, right) {
-                        const leftParts = left.split('.').map(Number);
-                        const rightParts = right.split('.').map(Number);
-                        for (let index = 0; index < 3; index += 1) {
-                          if (leftParts[index] !== rightParts[index]) {
-                            return leftParts[index] - rightParts[index];
-                          }
-                        }
-                        return 0;
-                      }
-
-                      async function assertNoHigherStableTag() {
-                        const refs = await github.paginate(github.rest.git.listMatchingRefs, {
-                          owner,
-                          repo,
-                          ref: 'tags/',
-                          per_page: 100,
-                        });
-                        const stableTags = refs
-                          .map((reference) => reference.ref.replace('refs/tags/', ''))
-                          .filter((tag) => /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(tag));
-                        const higher = stableTags.find((tag) => compareVersions(tag, version) > 0);
-                        if (higher) {
-                          throw new Error(`Higher stable tag ${higher} appeared before release ${version}.`);
-                        }
-                      }
-
-                      async function resolveTagCommit() {
-                        let reference;
-                        try {
-                          reference = await github.rest.git.getRef({ owner, repo, ref: `tags/${version}` });
-                        } catch (error) {
-                          if (error.status === 404) return null;
-                          throw error;
-                        }
-                        let object = reference.data.object;
-                        for (let depth = 0; object.type === 'tag' && depth < 5; depth += 1) {
-                          const annotated = await github.rest.git.getTag({ owner, repo, tag_sha: object.sha });
-                          object = annotated.data.object;
-                        }
-                        if (object.type !== 'commit') {
-                          throw new Error(`Tag ${version} does not resolve to a commit.`);
-                        }
-                        return object.sha;
-                      }
-
-                      await assertNoHigherStableTag();
-                      let tagSha = await resolveTagCommit();
-                      if (!tagSha) {
-                        try {
-                          await github.rest.git.createRef({
-                            owner,
-                            repo,
-                            ref: `refs/tags/${version}`,
-                            sha: releaseSha,
-                          });
-                        } catch (error) {
-                          if (error.status !== 422) throw error;
-                        }
-                        // The read-after-write can lag replication (observed on 2 of the
-                        // first 3 production releases), so retry the verify with a bounded
-                        // backoff before declaring the tag wrong.
-                        tagSha = await resolveTagCommit();
-                        for (let attempt = 0; !tagSha && attempt < 10; attempt += 1) {
-                          await new Promise((resolve) => setTimeout(resolve, 2000));
-                          tagSha = await resolveTagCommit();
-                        }
-                      }
-                      if (tagSha !== releaseSha) {
-                        throw new Error(`Tag ${version} points to ${tagSha}, expected ${releaseSha}.`);
-                      }
-                      await assertNoHigherStableTag();
-                      core.notice(`Release tag ${version} targets verified commit ${releaseSha}.`);
+                      const { env } = process;
+                      const { registerReleaseTag } = await import(`${env.RUNNER_TEMP}/release-toolkit/scripts/release-publish.mjs`);
+                      await registerReleaseTag({
+                        github,
+                        repo: context.repo,
+                        core,
+                        releaseSha: env.RELEASE_SHA,
+                        version: env.VERSION,
+                      });
 
     attest:
         name: Attest verified assets
@@ -640,6 +475,19 @@ jobs:
                   name: ${{ needs.resolve.outputs.artifact-name }}
                   path: release-payload
 
+            - name: Checkout release toolkit
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  # The reusable workflow's own commit: toolkit scripts always come
+                  # from exactly the ref the caller pinned in `uses:`.
+                  repository: ${{ job.workflow_repository }}
+                  ref: ${{ job.workflow_sha }}
+                  path: .release-toolkit
+                  persist-credentials: false
+
+            - name: Move release toolkit out of the workspace
+              run: mv .release-toolkit "$RUNNER_TEMP/release-toolkit"
+
             - name: Validate attestation inputs
               env:
                   EXPECTED_BASE: ${{ needs.resolve.outputs.base-sha }}
@@ -649,62 +497,15 @@ jobs:
                   MANIFEST_ID: ${{ inputs.manifest-id || inputs.plugin-name }}
                   RELEASE_ASSETS: ${{ inputs.release-assets }}
               run: |
-                  node - <<'NODE'
-                  const crypto = require('node:crypto');
-                  const fs = require('node:fs');
-                  const path = require('node:path');
-
-                  const root = path.resolve('release-payload');
-                  const assetNames = JSON.parse(process.env.RELEASE_ASSETS);
-                  const expectedEntries = [
-                    ...assetNames,
-                    'release-assets.json',
-                    'release-context.json',
-                    'release-notes.md',
-                  ].sort();
-                  if (JSON.stringify(fs.readdirSync(root).sort()) !== JSON.stringify(expectedEntries)) {
-                    throw new Error('Attestation payload contains unexpected files.');
-                  }
-                  for (const name of expectedEntries) {
-                    const stat = fs.lstatSync(path.join(root, name));
-                    if (!stat.isFile() || stat.isSymbolicLink()) {
-                      throw new Error(`Attestation payload entry is not a regular file: ${name}`);
-                    }
-                  }
-
-                  const context = JSON.parse(fs.readFileSync(path.join(root, 'release-context.json'), 'utf8'));
-                  if (context.schemaVersion !== 1 ||
-                      context.baseSha !== process.env.EXPECTED_BASE ||
-                      context.prNumber !== Number(process.env.EXPECTED_PR) ||
-                      context.releaseSha !== process.env.EXPECTED_SHA ||
-                      context.repository !== process.env.GITHUB_REPOSITORY ||
-                      context.version !== process.env.EXPECTED_VERSION) {
-                    throw new Error('Attestation context does not match validated workflow outputs.');
-                  }
-
-                  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'release-assets.json'), 'utf8'));
-                  const names = [...assetNames].sort();
-                  if (manifest.schemaVersion !== 1 || !Array.isArray(manifest.artifacts) ||
-                      JSON.stringify(manifest.artifacts.map((entry) => entry.name).sort()) !== JSON.stringify(names)) {
-                    throw new Error('Attestation asset manifest is invalid.');
-                  }
-                  for (const name of names) {
-                    const contents = fs.readFileSync(path.join(root, name));
-                    const entry = manifest.artifacts.find((candidate) => candidate.name === name);
-                    const digest = crypto.createHash('sha256').update(contents).digest('hex');
-                    if (!entry || entry.size !== contents.byteLength || entry.sha256 !== digest) {
-                      throw new Error(`Attestation asset does not match its manifest: ${name}`);
-                    }
-                  }
-                  const pluginManifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'));
-                  if (pluginManifest.id !== process.env.MANIFEST_ID ||
-                      pluginManifest.version !== process.env.EXPECTED_VERSION) {
-                    throw new Error('Plugin manifest identity does not match the expected release.');
-                  }
-                  if (!fs.readFileSync(path.join(root, 'release-notes.md'), 'utf8').trim()) {
-                    throw new Error('Release notes are empty.');
-                  }
-                  NODE
+                  node "$RUNNER_TEMP/release-toolkit/scripts/release-contract.mjs" verify-payload \
+                    --root release-payload \
+                    --assets "$(jq -er 'join(",")' <<< "$RELEASE_ASSETS")" \
+                    --base-sha "$EXPECTED_BASE" \
+                    --pr-number "$EXPECTED_PR" \
+                    --release-sha "$EXPECTED_SHA" \
+                    --repository "$GITHUB_REPOSITORY" \
+                    --version "$EXPECTED_VERSION" \
+                    --manifest-id "$MANIFEST_ID"
 
             - name: Resolve attestation subjects
               id: subjects
@@ -765,6 +566,19 @@ jobs:
                         --deny-self-hosted-runners
                   done
 
+            - name: Checkout release toolkit
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  # The reusable workflow's own commit: toolkit scripts always come
+                  # from exactly the ref the caller pinned in `uses:`.
+                  repository: ${{ job.workflow_repository }}
+                  ref: ${{ job.workflow_sha }}
+                  path: .release-toolkit
+                  persist-credentials: false
+
+            - name: Move release toolkit out of the workspace
+              run: mv .release-toolkit "$RUNNER_TEMP/release-toolkit"
+
             - name: Upload, verify, and publish release
               uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
               env:
@@ -776,326 +590,23 @@ jobs:
                   RELEASE_ASSETS: ${{ inputs.release-assets }}
               with:
                   script: |
-                      const crypto = require('node:crypto');
-                      const fs = require('node:fs');
-                      const path = require('node:path');
-
-                      const root = path.resolve('release-payload');
-                      const assetNames = JSON.parse(process.env.RELEASE_ASSETS).slice().sort();
-                      const expectedEntries = [
-                        ...assetNames,
-                        'release-assets.json',
-                        'release-context.json',
-                        'release-notes.md',
-                      ].sort();
-                      const actualEntries = fs.readdirSync(root).sort();
-                      if (JSON.stringify(actualEntries) !== JSON.stringify(expectedEntries)) {
-                        throw new Error('Release payload contains unexpected files.');
-                      }
-                      for (const name of expectedEntries) {
-                        const stat = fs.lstatSync(path.join(root, name));
-                        if (!stat.isFile() || stat.isSymbolicLink()) {
-                          throw new Error(`Release payload entry is not a regular file: ${name}`);
-                        }
-                      }
-
-                      const releaseContext = JSON.parse(fs.readFileSync(path.join(root, 'release-context.json'), 'utf8'));
-                      const manifest = JSON.parse(fs.readFileSync(path.join(root, 'release-assets.json'), 'utf8'));
-                      const version = process.env.EXPECTED_VERSION;
-                      const releaseSha = process.env.EXPECTED_SHA;
-                      const expectedPr = Number(process.env.EXPECTED_PR);
-                      if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version) ||
-                          !/^[0-9a-f]{40}$/.test(releaseSha) ||
-                          !Number.isSafeInteger(expectedPr) || expectedPr < 1) {
-                        throw new Error('Invalid expected release identity.');
-                      }
-                      if (releaseContext.schemaVersion !== 1 ||
-                          releaseContext.baseSha !== process.env.EXPECTED_BASE ||
-                          releaseContext.version !== version ||
-                          releaseContext.releaseSha !== releaseSha ||
-                          releaseContext.prNumber !== expectedPr ||
-                          releaseContext.repository !== process.env.GITHUB_REPOSITORY) {
-                        throw new Error('Release context does not match validated workflow outputs.');
-                      }
-                      if (manifest.schemaVersion !== 1 || !Array.isArray(manifest.artifacts) ||
-                          manifest.artifacts.length !== assetNames.length) {
-                        throw new Error('Invalid release asset manifest.');
-                      }
-
-                      const assets = new Map();
-                      for (const name of assetNames) {
-                        const entry = manifest.artifacts.find((candidate) => candidate.name === name);
-                        const contents = fs.readFileSync(path.join(root, name));
-                        const digest = crypto.createHash('sha256').update(contents).digest('hex');
-                        if (!entry || entry.sha256 !== digest || entry.size !== contents.byteLength) {
-                          throw new Error(`Local release asset does not match its manifest: ${name}`);
-                        }
-                        assets.set(name, { contents, digest, size: contents.byteLength });
-                      }
-                      const manifestNames = manifest.artifacts.map((entry) => entry.name).sort();
-                      if (JSON.stringify(manifestNames) !== JSON.stringify(assetNames)) {
-                        throw new Error('Release asset manifest contains unexpected names.');
-                      }
-
-                      const notes = fs.readFileSync(path.join(root, 'release-notes.md'), 'utf8');
-                      if (!notes.trim()) throw new Error('Release notes are empty.');
-                      const pluginManifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'));
-                      if (pluginManifest.id !== process.env.MANIFEST_ID || pluginManifest.version !== version) {
-                        throw new Error('Plugin manifest identity does not match the expected release.');
-                      }
-                      const { owner, repo } = context.repo;
-
-                      function contentType(name) {
-                        if (name.endsWith('.json')) return 'application/json';
-                        if (name.endsWith('.css')) return 'text/css';
-                        return 'text/javascript';
-                      }
-
-                      async function resolveTagCommit(tag) {
-                        let reference;
-                        try {
-                          reference = await github.rest.git.getRef({ owner, repo, ref: `tags/${tag}` });
-                        } catch (error) {
-                          if (error.status === 404) return null;
-                          throw error;
-                        }
-                        let object = reference.data.object;
-                        for (let depth = 0; object.type === 'tag' && depth < 5; depth += 1) {
-                          const annotated = await github.rest.git.getTag({ owner, repo, tag_sha: object.sha });
-                          object = annotated.data.object;
-                        }
-                        if (object.type !== 'commit') throw new Error(`Tag ${tag} does not resolve to a commit.`);
-                        return object.sha;
-                      }
-
-                      async function removeRecoveryBranch() {
-                        const ref = `heads/release-run/${version}`;
-                        let branch;
-                        try {
-                          branch = await github.rest.git.getRef({ owner, repo, ref });
-                        } catch (error) {
-                          if (error.status === 404) return;
-                          throw error;
-                        }
-                        if (branch.data.object.sha !== releaseSha) {
-                          throw new Error(
-                            `Recovery branch points to ${branch.data.object.sha}, expected ${releaseSha}.`,
-                          );
-                        }
-                        await github.rest.git.deleteRef({ owner, repo, ref });
-                      }
-
-                      async function downloadDigest(asset) {
-                        const response = await github.request(
-                          'GET /repos/{owner}/{repo}/releases/assets/{asset_id}',
-                          {
-                            owner,
-                            repo,
-                            asset_id: asset.id,
-                            headers: { accept: 'application/octet-stream' },
-                          },
-                        );
-                        let contents;
-                        if (Buffer.isBuffer(response.data)) contents = response.data;
-                        else if (response.data instanceof ArrayBuffer) contents = Buffer.from(response.data);
-                        else if (ArrayBuffer.isView(response.data)) {
-                          contents = Buffer.from(response.data.buffer, response.data.byteOffset, response.data.byteLength);
-                        } else {
-                          contents = Buffer.from(response.data);
-                        }
-                        return crypto.createHash('sha256').update(contents).digest('hex');
-                      }
-
-                      async function verifyRemoteAssets(releaseId) {
-                        const remoteAssets = await github.paginate(github.rest.repos.listReleaseAssets, {
-                          owner,
-                          repo,
-                          release_id: releaseId,
-                          per_page: 100,
-                        });
-                        const names = remoteAssets.map((asset) => asset.name).sort();
-                        if (JSON.stringify(names) !== JSON.stringify(assetNames)) {
-                          throw new Error('GitHub release contains unexpected or missing assets.');
-                        }
-                        for (const remote of remoteAssets) {
-                          const expected = assets.get(remote.name);
-                          if (!expected || remote.size !== expected.size) {
-                            throw new Error(`GitHub release asset size mismatch: ${remote.name}`);
-                          }
-                          if (remote.digest && remote.digest !== `sha256:${expected.digest}`) {
-                            throw new Error(`GitHub release asset API digest mismatch: ${remote.name}`);
-                          }
-                          const downloadedDigest = await downloadDigest(remote);
-                          if (downloadedDigest !== expected.digest) {
-                            throw new Error(`Downloaded GitHub release asset digest mismatch: ${remote.name}`);
-                          }
-                        }
-                      }
-
-                      async function waitForPublishedRelease(releaseId) {
-                        for (let attempt = 0; attempt < 30; attempt += 1) {
-                          const current = await github.rest.repos.getRelease({ owner, repo, release_id: releaseId });
-                          if (!current.data.draft && current.data.tag_name === version) {
-                            return current.data;
-                          }
-                          if (attempt < 29) {
-                            await new Promise((resolve) => setTimeout(resolve, 1000));
-                          }
-                        }
-                        throw new Error(`GitHub did not converge release ${version} to published state.`);
-                      }
-
-                      async function waitForDraftReleaseTag(releaseId) {
-                        for (let attempt = 0; attempt < 30; attempt += 1) {
-                          const current = await github.rest.repos.getRelease({ owner, repo, release_id: releaseId });
-                          if (current.data.draft && current.data.tag_name === version) {
-                            return current.data;
-                          }
-                          if (attempt < 29) {
-                            await new Promise((resolve) => setTimeout(resolve, 1000));
-                          }
-                        }
-                        throw new Error(`GitHub did not restore draft release ${version} to its tag.`);
-                      }
-
-                      const tagSha = await resolveTagCommit(version);
-                      if (tagSha !== releaseSha) {
-                        throw new Error(`Tag ${version} points to ${tagSha}, expected ${releaseSha}.`);
-                      }
-                      const releases = await github.paginate(github.rest.repos.listReleases, {
-                        owner,
-                        repo,
-                        per_page: 100,
+                      const { env } = process;
+                      const { publishRelease } = await import(`${env.RUNNER_TEMP}/release-toolkit/scripts/release-publish.mjs`);
+                      await publishRelease({
+                        github,
+                        repo: context.repo,
+                        core,
+                        root: 'release-payload',
+                        identity: {
+                          baseSha: env.EXPECTED_BASE,
+                          prNumber: Number(env.EXPECTED_PR),
+                          releaseSha: env.EXPECTED_SHA,
+                          repository: env.GITHUB_REPOSITORY,
+                          version: env.EXPECTED_VERSION,
+                        },
+                        manifestId: env.MANIFEST_ID,
+                        assets: JSON.parse(env.RELEASE_ASSETS),
                       });
-                      const matches = releases.filter((release) => release.tag_name === version);
-                      if (matches.length > 1) throw new Error(`Multiple releases use tag ${version}.`);
-                      // The GitHub release is created by the default GITHUB_TOKEN in this job, so
-                      // its author stays github-actions[bot] - not the release App bot.
-                      const recoverableDrafts = releases.filter((release) =>
-                        release.draft &&
-                        /^untagged-[0-9a-f-]+$/.test(release.tag_name) &&
-                        release.name === version &&
-                        release.target_commitish === releaseSha &&
-                        release.body === notes &&
-                        !release.prerelease &&
-                        release.author?.login === 'github-actions[bot]'
-                      );
-                      if (recoverableDrafts.length > 1 || (matches.length === 1 && recoverableDrafts.length)) {
-                        throw new Error(`Multiple release records could represent ${version}.`);
-                      }
-                      let release = matches[0];
-                      if (!release && recoverableDrafts.length === 1) {
-                        release = recoverableDrafts[0];
-                        await verifyRemoteAssets(release.id);
-                        await github.rest.repos.updateRelease({
-                          owner,
-                          repo,
-                          release_id: release.id,
-                          tag_name: version,
-                          target_commitish: releaseSha,
-                          name: version,
-                          body: notes,
-                          draft: true,
-                          prerelease: false,
-                        });
-                        release = await waitForDraftReleaseTag(release.id);
-                        core.notice(`Restored exact orphaned draft release ${version} to its durable tag.`);
-                      }
-                      if (!release) {
-                        const created = await github.rest.repos.createRelease({
-                          owner,
-                          repo,
-                          tag_name: version,
-                          target_commitish: releaseSha,
-                          name: version,
-                          body: notes,
-                          draft: true,
-                          prerelease: false,
-                        });
-                        release = created.data;
-                      }
-                      const resolvedTagSha = await resolveTagCommit(version);
-                      if (resolvedTagSha !== releaseSha) {
-                        throw new Error(`Release tag ${version} does not resolve to ${releaseSha}.`);
-                      }
-
-                      if (!release.draft) {
-                        if (release.name !== version || release.body !== notes || release.prerelease) {
-                          throw new Error(`Published release ${version} metadata does not match.`);
-                        }
-                        await verifyRemoteAssets(release.id);
-                        if (await resolveTagCommit(version) !== releaseSha) {
-                          throw new Error(`Published release tag ${version} changed during verification.`);
-                        }
-                        await removeRecoveryBranch();
-                        core.notice(`Release ${version} was already published and verifies exactly.`);
-                        return;
-                      }
-
-                      const updated = await github.rest.repos.updateRelease({
-                        owner,
-                        repo,
-                        release_id: release.id,
-                        tag_name: version,
-                        target_commitish: releaseSha,
-                        name: version,
-                        body: notes,
-                        draft: true,
-                        prerelease: false,
-                      });
-                      release = updated.data;
-                      const existingAssets = await github.paginate(github.rest.repos.listReleaseAssets, {
-                        owner,
-                        repo,
-                        release_id: release.id,
-                        per_page: 100,
-                      });
-                      for (const asset of existingAssets) {
-                        await github.rest.repos.deleteReleaseAsset({ owner, repo, asset_id: asset.id });
-                      }
-                      for (const [name, asset] of assets) {
-                        await github.rest.repos.uploadReleaseAsset({
-                          owner,
-                          repo,
-                          release_id: release.id,
-                          name,
-                          headers: {
-                            'content-type': contentType(name),
-                            'content-length': asset.size,
-                          },
-                          data: asset.contents,
-                        });
-                      }
-                      await verifyRemoteAssets(release.id);
-
-                      if (await resolveTagCommit(version) !== releaseSha) {
-                        throw new Error(`Release tag ${version} changed before publication.`);
-                      }
-                      await github.rest.repos.updateRelease({
-                        owner,
-                        repo,
-                        release_id: release.id,
-                        tag_name: version,
-                        target_commitish: releaseSha,
-                        name: version,
-                        body: notes,
-                        draft: false,
-                        prerelease: false,
-                        make_latest: 'true',
-                      });
-                      release = await waitForPublishedRelease(release.id);
-                      if (await resolveTagCommit(version) !== releaseSha) {
-                        throw new Error(`Release tag ${version} changed during publication.`);
-                      }
-                      await verifyRemoteAssets(release.id);
-
-                      // All mutable release inputs were verified before publication. Do not
-                      // demote a published release on a later verification failure: GitHub
-                      // detaches its tag and renames the draft to untagged-*. A recovery run
-                      // instead revalidates the public release exactly and finishes only when
-                      // the tag and downloaded asset digests still match.
-                      await removeRecoveryBranch();
-                      core.notice(`Published and verified ${process.env.MANIFEST_ID} ${version} at ${releaseSha}.`);
 
     notify:
         name: Send notifications
