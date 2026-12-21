@@ -1,0 +1,9 @@
+{
+	"id": "review-fixture",
+	"name": "Review Fixture",
+	"version": "1.0.0",
+	"minAppVersion": "1.13.4",
+	"description": "Exercises the community directory review checks.",
+	"author": "Example Author",
+	"isDesktopOnly": false
+}

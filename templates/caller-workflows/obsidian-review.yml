@@ -1,0 +1,33 @@
+name: Obsidian review
+
+# Caller stub for the reusable Obsidian review workflow. Copy to
+# .github/workflows/obsidian-review.yml.
+#
+# Pull requests only: the review checks code, so one run per PR update covers
+# everything that lands, and a push run would repeat it. No path filters, so
+# the check can be required without blocking docs-only PRs.
+on:
+    pull_request:
+        branches: [master]
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+concurrency:
+    group: obsidian-review-${{ github.ref }}
+    cancel-in-progress: true
+
+jobs:
+    review:
+        uses: chhoumann/obsidian-plugin-workflows/.github/workflows/obsidian-review.yml@5e721525775ffc0461c9628e0ad05c50315356af # v5.2.0
+        with:
+            package-manager: pnpm
+            node-version: "24"
+            # Defaults: the plugin root, src/**/*.{ts,tsx}, and styles.css.
+            # Point css-files at the source stylesheet when styles.css is a
+            # build output.
+            source-globs: |
+                src/**/*.{ts,tsx}
+            css-files: |
+                styles.css

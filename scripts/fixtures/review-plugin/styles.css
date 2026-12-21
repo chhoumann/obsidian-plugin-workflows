@@ -1,0 +1,4 @@
+/* Advisory: the review warns about :has(). */
+.review-fixture-row:has(.review-fixture-action) {
+	display: flex;
+}

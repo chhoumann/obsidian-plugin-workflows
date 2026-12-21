@@ -48,7 +48,9 @@ jobs:
                   cache: pnpm
 
             - name: Install
-              run: pnpm install --frozen-lockfile --ignore-scripts
+              run: |
+                  pnpm install --frozen-lockfile --ignore-scripts
+                  pnpm --dir review-toolkit install --frozen-lockfile --ignore-scripts
 
             - name: Test
               run: npm test
@@ -117,6 +119,29 @@ jobs:
                 test -S "$HOME/.obsidian-cli.sock"
                 grep -F "obsidian-$OBSIDIAN_VERSION/resources/obsidian.asar" "$RUNNER_TEMP/obsidian.log"
                 "$OBSIDIAN_CLI" version
+
+    # Reviews the committed fixture plugin through the shipped reusable
+    # workflow: a real install of both the toolkit and the plugin, then the
+    # review. The fixture carries two advisory findings and no errors.
+    obsidian-review:
+        # actionlint 1.7.12 rejects the $/ form, and checks the inputs of ./ calls.
+        uses: ./.github/workflows/obsidian-review.yml # zizmor: ignore[self-repository]
+        permissions:
+            contents: read
+        with:
+            working-directory: scripts/fixtures/review-plugin
+
+    obsidian-review-result:
+        name: Obsidian review reports the fixture's warnings
+        needs: obsidian-review
+        runs-on: ubuntu-latest
+        permissions: {}
+        steps:
+            - name: Expect 0 errors and 2 warnings
+              env:
+                  ERRORS: ${{ needs.obsidian-review.outputs.errors }}
+                  WARNINGS: ${{ needs.obsidian-review.outputs.warnings }}
+              run: test "$ERRORS" = 0 && test "$WARNINGS" = 2
 
     # Runs the shipped PR-title gate on this repo's own PRs, with the token
     # ceiling the caller stub grants.

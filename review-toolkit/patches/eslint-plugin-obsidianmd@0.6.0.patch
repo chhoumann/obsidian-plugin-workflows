@@ -1,0 +1,26 @@
+diff --git a/dist/lib/rules/noUnsupportedApi.js b/dist/lib/rules/noUnsupportedApi.js
+index 88c3c3b2d98869bb589f6fa14833334aef163a38..0f3e377e51f23f74362e9a2324d8cf591d564d9a 100644
+--- a/dist/lib/rules/noUnsupportedApi.js
++++ b/dist/lib/rules/noUnsupportedApi.js
+@@ -1959,6 +1959,10 @@ function isObsidianDeclaration(declaration) {
+     return fileName.includes("/obsidian/obsidian.d.ts");
+ }
+ function loadCachedSinceMap(dtsPath, obsidianVersion) {
++    // obsidian-review: the cache lives in the linted project's node_modules,
++    // next to obsidian.d.ts. The review must not write there, so it rebuilds
++    // the map in memory on every run.
++    return undefined;
+     try {
+         const cachePath = getCachePath(dtsPath);
+         const raw = readFileSync(cachePath, "utf8");
+@@ -1987,6 +1991,10 @@ function isSinceEntries(entries) {
+                 (listed[1] === null || typeof listed[1] === "string"))));
+ }
+ function saveSinceMapCache(dtsPath, obsidianVersion, sinceMap) {
++    // obsidian-review: the cache lives in the linted project's node_modules,
++    // next to obsidian.d.ts. The review must not write there, so it rebuilds
++    // the map in memory on every run.
++    return;
+     try {
+         const cachePath = getCachePath(dtsPath);
+         mkdirSync(dirname(cachePath), { recursive: true });

@@ -1,0 +1,11 @@
+{
+	"name": "review-fixture",
+	"version": "1.0.0",
+	"private": true,
+	"description": "Minimal plugin the self-test runs the Obsidian review workflow against.",
+	"license": "MIT",
+	"devDependencies": {
+		"obsidian": "1.16.0"
+	},
+	"packageManager": "pnpm@12.28.0"
+}

@@ -15,7 +15,7 @@ truth. Each plugin repo consumes the workflows via `workflow_call` and pins a
 version, so a fix lands once here and every consumer picks it up.
 
 This repo carries two things: the **reusable CI/quality workflows** (`ci.yml`,
-`obsidian-e2e.yml`, `codeql.yml`, `dependency-review.yml`, `pr-title.yml`) and the **shared forensic
+`obsidian-e2e.yml`, `obsidian-review.yml`, `codeql.yml`, `dependency-review.yml`, `pr-title.yml`) and the **shared forensic
 release pipeline** (`release-prepare.yml`, `release-validate.yml`, `release.yml`
 plus the `scripts/` release toolkit). All four plugin repos standardize on the
 same PR-to-release model; a consumer keeps only thin caller stubs and pins a ref.
@@ -122,6 +122,62 @@ separate workflow could fail without holding back the release.
 
 Example caller: the `e2e` job in
 [`templates/caller-workflows/ci.yml`](./templates/caller-workflows/ci.yml).
+
+### `obsidian-review.yml`
+
+A PR check for the Obsidian community directory review findings that a
+plugin's own lint setup misses. It needs no ESLint config in the plugin and
+works next to Oxlint and [`obsidian-policy`](https://github.com/chhoumann/obsidian-policy),
+whose syntax-only rules cannot see types, manifests or CSS. One job, named
+`Review`:
+
+| Check | Errors (fail the job) | Warnings (annotations only) |
+| --- | --- | --- |
+| Type-aware [`eslint-plugin-obsidianmd`](https://github.com/obsidianmd/eslint-plugin) 0.6.0 rules | `no-unsupported-api`, `no-plugin-as-component`, `no-static-styles-assignment` | `no-misused-promises`, `prefer-create-el` |
+| `manifest.json`, `versions.json` and root license | For example a blank `description`, invalid semver, "Obsidian" or "plugin" in the name, a non-HTTPS URL, no root `LICENSE` | For example description style, unknown or missing recommended fields, a banned word in the ID |
+| Stylelint profile on shipped CSS | External `url()` | `:has()`, features Obsidian's Electron lacks at `minAppVersion`, `!important`, named colors, unknown selectors and units |
+
+The rules, messages and Stylelint profile are those of the directory's
+[`obsidianmd/obsidian-workflows`](https://github.com/obsidianmd/obsidian-workflows)
+action, with the newer rule versions that catch unquoted `setCssStyles` keys and
+event overloads such as `property-menu`. A banned word in the plugin ID is a
+warning because listed plugins keep their IDs. README checks are not included.
+
+| Input | Type | Default | Purpose |
+| --- | --- | --- | --- |
+| `package-manager` | string | `pnpm` | `pnpm` or `npm`, for the plugin's frozen-lockfile install. |
+| `node-version` | string | `"24"` | Passed to `actions/setup-node`. |
+| `working-directory` | string | `.` | Plugin root, with `manifest.json`, `tsconfig.json` and the lockfile. |
+| `source-globs` | string | `src/**/*.{ts,tsx}` | TypeScript sources, one glob per line. Test files are skipped. |
+| `css-files` | string | `styles.css` | Shipped CSS files, one per line. Missing files are skipped. |
+
+Outputs `errors` and `warnings` give the counts. Every finding prints as
+`file:line  severity  rule  message` and as a GitHub annotation.
+
+The plugin's dependencies are installed only for their type declarations,
+including the `obsidian` package that `no-unsupported-api` reads API history
+from; the job fails if it is missing. Every source file must belong to the
+plugin's `tsconfig.json`, or the job reports it as unanalyzable. The review
+toolkit (`review-toolkit/`) comes from the reusable workflow's own commit and
+installs from its own lockfile in `$RUNNER_TEMP`, ignoring the caller's pnpm
+config. It loads no ESLint or Stylelint config from the plugin and writes
+nothing into the plugin's checkout or `node_modules`. One pnpm store cache
+covers both installs.
+
+**Run it on pull requests only.** Findings depend on the code, so one run per PR
+update covers what lands; a push run on the default branch would repeat it. The
+caller stub has no path filters, so `Review` can be a required status check
+without blocking docs-only PRs.
+
+Run it locally from a checkout of this repo after installing the plugin's
+dependencies:
+
+```sh
+pnpm --dir review-toolkit install --frozen-lockfile --ignore-scripts --prod
+node review-toolkit/review.mjs --root ../my-plugin
+```
+
+Example caller: [`templates/caller-workflows/obsidian-review.yml`](./templates/caller-workflows/obsidian-review.yml).
 
 ### `codeql.yml`
 
@@ -450,12 +506,14 @@ immutable semver tag for that comment and for Dependabot to compare against.
 2. If the plugin has a desktop E2E suite, replace its hand-written E2E job with
    the `e2e` job from the same stub and move the suite's commands into
    `e2e-command`.
-3. Replace `codeql.yml`, `dependency-review.yml`, and `pr-title.yml` with their
+3. Add the [`obsidian-review.yml` caller stub](./templates/caller-workflows/obsidian-review.yml).
+   Set `css-files` to the source stylesheet if `styles.css` is a build output.
+4. Replace `codeql.yml`, `dependency-review.yml`, and `pr-title.yml` with their
    caller stubs. Keep the CodeQL `schedule:` cron and the PR-title
    `pull_request_target` trigger.
-4. Align `.github/dependabot.yml` with `templates/dependabot.yml`, and add a
+5. Align `.github/dependabot.yml` with `templates/dependabot.yml`, and add a
    `github-actions` entry so the SHA pins get updated.
-5. Open a PR. Verify all checks run and that required-check names still match
+6. Open a PR. Verify all checks run and that required-check names still match
    your branch protection (the job names are `Test`, `Build + Lint`,
-   `E2E (Obsidian <version>)`, `Analyze (...)`, `Dependency Review`,
+   `E2E (Obsidian <version>)`, `Review`, `Analyze (...)`, `Dependency Review`,
    `Validate PR title`).
