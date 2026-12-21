@@ -39,6 +39,9 @@ CI and quality:
 - `ci.yml` - `push` + `pull_request` with **no** path filters, plus
   `workflow_dispatch`. Its `e2e` job runs the desktop E2E suite through
   `obsidian-e2e.yml`; delete it if the plugin has no E2E suite.
+- `obsidian-review.yml` - `pull_request` with no path filters, plus
+  `workflow_dispatch`. Runs the Obsidian directory review checks once per PR
+  update.
 - `codeql.yml` - carries the weekly `schedule:` cron (a called workflow's own
   `schedule` never fires).
 - `dependency-review.yml` - `pull_request`, no path filters.

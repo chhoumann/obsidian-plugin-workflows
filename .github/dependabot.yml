@@ -29,3 +29,20 @@ updates:
     commit-message:
       prefix: build
       include: scope
+
+  # The review toolkit pins its own scanner versions in review-toolkit/. A bump
+  # of eslint-plugin-obsidianmd also needs its patch in review-toolkit/patches/
+  # regenerated.
+  - package-ecosystem: npm
+    directory: /review-toolkit
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    groups:
+      review-toolkit:
+        patterns: ["*"]
+    commit-message:
+      prefix: build
+      include: scope

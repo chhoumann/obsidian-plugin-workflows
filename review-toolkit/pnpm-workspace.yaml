@@ -1,0 +1,6 @@
+# Make the review toolkit its own workspace root, independent of any caller
+# workspace and of this repository's release toolkit.
+# Only resolve packages published at least seven days ago.
+minimumReleaseAge: 10080
+patchedDependencies:
+  eslint-plugin-obsidianmd@0.6.0: patches/eslint-plugin-obsidianmd@0.6.0.patch

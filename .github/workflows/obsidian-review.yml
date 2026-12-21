@@ -1,0 +1,142 @@
+name: Obsidian review
+
+# Reusable PR check for the Obsidian community directory review findings that a
+# plugin's own lint setup misses: five type-aware eslint-plugin-obsidianmd rules
+# (no-unsupported-api, no-plugin-as-component, no-static-styles-assignment as
+# errors; no-misused-promises, prefer-create-el as warnings), the manifest,
+# versions.json and root license checks, and the directory's Stylelint profile
+# for shipped CSS. Errors fail the job; warnings are annotations only.
+#
+# The review toolkit comes from this workflow's own commit and installs from its
+# own lockfile in RUNNER_TEMP, so the caller's lint setup, pnpm config and
+# node_modules are neither used nor changed. The caller's dependencies are
+# installed only for their type declarations, including the obsidian package.
+#
+# Trigger it on pull_request only: findings depend on the code, so a PR run
+# covers what lands, and a push run would repeat it. See
+# templates/caller-workflows/obsidian-review.yml.
+
+on:
+    workflow_call:
+        inputs:
+            package-manager:
+                description: "Package manager of the plugin: pnpm or npm."
+                type: string
+                required: false
+                default: pnpm
+            node-version:
+                description: "Node.js version passed to actions/setup-node."
+                type: string
+                required: false
+                default: "24"
+            working-directory:
+                description: "Plugin root, with manifest.json, tsconfig.json and the lockfile."
+                type: string
+                required: false
+                default: "."
+            source-globs:
+                description: "TypeScript sources to check, one glob per line, relative to working-directory. Test files are skipped."
+                type: string
+                required: false
+                default: "src/**/*.{ts,tsx}"
+            css-files:
+                description: "CSS files the plugin ships, one per line, relative to working-directory. Missing files are skipped."
+                type: string
+                required: false
+                default: "styles.css"
+        outputs:
+            errors:
+                description: "Number of errors the review found."
+                value: ${{ jobs.review.outputs.errors }}
+            warnings:
+                description: "Number of warnings the review found."
+                value: ${{ jobs.review.outputs.warnings }}
+
+permissions:
+    contents: read
+
+jobs:
+    review:
+        name: Review
+        runs-on: ubuntu-latest
+        # Two installs and a type-aware lint of a 481-file plugin take about a
+        # minute. Anything past ten means a hung install or TypeScript server.
+        timeout-minutes: 10
+        outputs:
+            errors: ${{ steps.review.outputs.errors }}
+            warnings: ${{ steps.review.outputs.warnings }}
+        steps:
+            - name: Harden Runner
+              uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+              with:
+                  egress-policy: audit
+            - name: Checkout
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - name: Checkout review toolkit
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  # The reusable workflow's own commit, as in the release workflows.
+                  repository: ${{ job.workflow_repository }}
+                  ref: ${{ job.workflow_sha }}
+                  path: .obsidian-review-toolkit
+                  sparse-checkout: /review-toolkit/
+                  sparse-checkout-cone-mode: false
+                  persist-credentials: false
+            # The toolkit's packageManager pin selects pnpm 12, which switches
+            # to the caller's own pin inside the caller's checkout. One store
+            # cache covers both lockfiles.
+            - name: Setup pnpm
+              uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+              with:
+                  package_json_file: .obsidian-review-toolkit/review-toolkit/package.json
+                  cache: true
+                  cache_dependency_path: |
+                      .obsidian-review-toolkit/review-toolkit/pnpm-lock.yaml
+                      ${{ inputs.working-directory }}/pnpm-lock.yaml
+            - name: Use Node.js ${{ inputs.node-version }}
+              uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+              with:
+                  node-version: ${{ inputs.node-version }}
+                  check-latest: true
+                  cache: ${{ inputs.package-manager == 'npm' && 'npm' || '' }}
+                  cache-dependency-path: ${{ inputs.working-directory }}/package-lock.json
+            - name: Install review toolkit
+              run: |
+                  TOOLKIT="$RUNNER_TEMP/obsidian-review-toolkit"
+                  mv .obsidian-review-toolkit/review-toolkit "$TOOLKIT"
+                  rm -rf .obsidian-review-toolkit
+                  pnpm --dir "$TOOLKIT" install --frozen-lockfile --ignore-scripts --prod
+            - name: Install plugin dependencies
+              working-directory: ${{ inputs.working-directory }}
+              env:
+                  PACKAGE_MANAGER: ${{ inputs.package-manager }}
+              run: |
+                  case "$PACKAGE_MANAGER" in
+                      npm) npm ci ;;
+                      pnpm) pnpm install --frozen-lockfile ;;
+                      *) echo "Expected npm or pnpm" >&2; exit 1 ;;
+                  esac
+            - name: Review
+              id: review
+              env:
+                  WORKING_DIRECTORY: ${{ inputs.working-directory }}
+                  SOURCE_GLOBS: ${{ inputs.source-globs }}
+                  CSS_FILES: ${{ inputs.css-files }}
+              run: |
+                  REPORT="$RUNNER_TEMP/obsidian-review.json"
+                  ARGS=(--root "$WORKING_DIRECTORY" --json "$REPORT")
+                  while read -r GLOB; do
+                      [ -n "$GLOB" ] && ARGS+=(--source "$GLOB")
+                  done <<< "$SOURCE_GLOBS"
+                  while read -r FILE; do
+                      [ -n "$FILE" ] && ARGS+=(--css "$FILE")
+                  done <<< "$CSS_FILES"
+                  STATUS=0
+                  node "$RUNNER_TEMP/obsidian-review-toolkit/review.mjs" "${ARGS[@]}" || STATUS=$?
+                  if [ -f "$REPORT" ]; then
+                      echo "errors=$(jq .errors "$REPORT")" >> "$GITHUB_OUTPUT"
+                      echo "warnings=$(jq .warnings "$REPORT")" >> "$GITHUB_OUTPUT"
+                  fi
+                  exit "$STATUS"

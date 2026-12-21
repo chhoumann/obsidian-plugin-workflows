@@ -1,0 +1,20 @@
+{
+	"name": "obsidian-review-toolkit",
+	"version": "0.0.0",
+	"private": true,
+	"description": "Pinned type-aware ESLint, Stylelint and metadata checks that mirror the Obsidian community directory review.",
+	"type": "module",
+	"license": "MIT",
+	"dependencies": {
+		"eslint": "9.37.0",
+		"eslint-plugin-obsidianmd": "0.6.0",
+		"stylelint": "17.6.0",
+		"stylelint-no-unsupported-browser-features": "8.1.1",
+		"typescript": "6.0.3",
+		"typescript-eslint": "8.61.1"
+	},
+	"devDependencies": {
+		"obsidian": "1.16.0"
+	},
+	"packageManager": "pnpm@12.28.0"
+}
