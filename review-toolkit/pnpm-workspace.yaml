@@ -4,3 +4,9 @@
 minimumReleaseAge: 10080
 patchedDependencies:
   eslint-plugin-obsidianmd@0.6.0: patches/eslint-plugin-obsidianmd@0.6.0.patch
+# @microsoft/eslint-plugin-sdl@1.1.0, a dependency of eslint-plugin-obsidianmd,
+# pins eslint-plugin-n@17.10.3, which asks for minimatch ^9. That line is
+# vulnerable to GHSA-g3hv-75wg-m249 and GHSA-c859-jr93-m5j4. The plugin only
+# uses `new Minimatch(pattern, options).match()`, unchanged in minimatch 11.
+overrides:
+  eslint-plugin-n@17.10.3>minimatch: ^11.0.8

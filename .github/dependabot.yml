@@ -40,6 +40,15 @@ updates:
       day: monday
     cooldown:
       default-days: 7
+    ignore:
+      # eslint-plugin-obsidianmd@0.6.0 reads ts.TypeFlags and other parts of the
+      # TypeScript 6 JS compiler API, which TypeScript 7 no longer ships.
+      - dependency-name: typescript
+        update-types: ["version-update:semver-major"]
+      # eslint-plugin-obsidianmd@0.6.0 depends on @microsoft/eslint-plugin-sdl,
+      # eslint-plugin-import and eslint-plugin-react, which all require eslint 9.
+      - dependency-name: eslint
+        update-types: ["version-update:semver-major"]
     groups:
       review-toolkit:
         patterns: ["*"]
