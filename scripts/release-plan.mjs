@@ -125,6 +125,8 @@ function generateNotes(commits, url, previousTag, version, date) {
 		parsedCommits(commits, { issuePrefixes: ["#", "gh-"] }),
 		{
 			host, owner, repository, version, previousTag, currentTag: version,
+			// The writer's default is "commits", GitHub's history page, not the commit.
+			commit: "commit",
 			linkCompare: Boolean(previousTag),
 			linkReferences: true,
 		},
