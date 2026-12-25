@@ -149,7 +149,7 @@ export function assertReleaseVersion(value) {
 
 /**
  * Obsidian's manifest.minAppVersion (and every versions.json value) is a stable
- * semantic version. Asserting the shape lets the release gate compare floors.
+ * semantic version.
  * @param {unknown} value
  * @param {string} label
  */
@@ -171,23 +171,6 @@ function recordedMinAppVersion(versions, version, label) {
 		throw new Error(`${label} versions.json does not record ${version}.`);
 	}
 	return assertMinAppVersion(value, `${label} recorded`);
-}
-
-/**
- * A commit on the default branch may raise manifest.minAppVersion ahead of the
- * next release; versions.json records the new floor only when that release
- * materializes. The manifest floor must therefore equal the recorded floor or
- * exceed it - it may never fall below what was already published.
- * @param {string} recorded
- * @param {string} manifest
- * @param {string} label
- */
-export function assertPendingMinAppVersion(recorded, manifest, label) {
-	if (manifest !== recorded && compareVersions(manifest, recorded) <= 0) {
-		throw new Error(
-			`${label} minAppVersion must increase from the released compatibility floor.`,
-		);
-	}
 }
 
 /**
@@ -304,8 +287,7 @@ export function validateCurrentVersionFiles(root, config) {
 	const packageLock = config.lockfile ? readJson(root, config.lockfile, config) : null;
 	const version = assertSynchronizedVersion(packageJson, packageLock, manifest, config, "current");
 	const manifestMinAppVersion = assertMinAppVersion(manifest.minAppVersion, "current manifest");
-	const recorded = recordedMinAppVersion(versions, version, "Current");
-	assertPendingMinAppVersion(recorded, manifestMinAppVersion, "Current");
+	recordedMinAppVersion(versions, version, "Current");
 	return { minAppVersion: manifestMinAppVersion, version };
 }
 
@@ -343,12 +325,8 @@ export function materializeVersionFiles(options) {
 	if (compareVersions(version, currentVersion) <= 0) {
 		throw new Error(`Release version ${version} must be newer than ${currentVersion}.`);
 	}
-	const sourceMinAppVersion = assertMinAppVersion(manifest.minAppVersion, "source manifest");
-	assertPendingMinAppVersion(
-		recordedMinAppVersion(versions, currentVersion, "Source"),
-		sourceMinAppVersion,
-		"Source",
-	);
+	assertMinAppVersion(manifest.minAppVersion, "source manifest");
+	recordedMinAppVersion(versions, currentVersion, "Source");
 	if (Object.prototype.hasOwnProperty.call(versions, version)) {
 		throw new Error(`versions.json already contains ${version}.`);
 	}
@@ -420,18 +398,9 @@ export function validateVersionFiles(options) {
 	if (compareVersions(version, baseVersion) <= 0) {
 		throw new Error(`Release version ${version} must be newer than ${baseVersion}.`);
 	}
-	const baseMinAppVersion = assertMinAppVersion(baseManifest.minAppVersion, "base");
-	const nextMinAppVersion = assertMinAppVersion(nextManifest.minAppVersion, "candidate");
-	if (compareVersions(nextMinAppVersion, baseMinAppVersion) < 0) {
-		throw new Error(
-			`Release minAppVersion ${nextMinAppVersion} must not be lower than base ${baseMinAppVersion}.`,
-		);
-	}
-	assertPendingMinAppVersion(
-		recordedMinAppVersion(baseVersions, baseVersion, "Base"),
-		baseMinAppVersion,
-		"Base",
-	);
+	assertMinAppVersion(baseManifest.minAppVersion, "base");
+	assertMinAppVersion(nextManifest.minAppVersion, "candidate");
+	recordedMinAppVersion(baseVersions, baseVersion, "Base");
 	if (nextPackage.version !== version) {
 		throw new Error(`Candidate version is ${String(nextPackage.version)}, expected ${version}.`);
 	}
@@ -468,8 +437,8 @@ export function validateVersionFiles(options) {
 
 /**
  * The release-time rule behind validatePreviousTagHistory and validateReleasedHistory:
- * the compatibility floor may only rise, and the recorded version history must
- * equal the release tag's.
+ * the recorded version history must equal the release tag's. The current
+ * minAppVersion may move either way; it applies only to the next release.
  * @param {{ previousManifest: Record<string, unknown>; previousVersions: Record<string, unknown>; manifest: Record<string, unknown>; versions: Record<string, unknown> }} input
  */
 function assertHistoryMatchesRelease(input) {
@@ -478,11 +447,6 @@ function assertHistoryMatchesRelease(input) {
 		"previous tag",
 	);
 	const baseMinAppVersion = assertMinAppVersion(input.manifest.minAppVersion, "base");
-	if (compareVersions(baseMinAppVersion, previousMinAppVersion) < 0) {
-		throw new Error(
-			`Base minAppVersion ${baseMinAppVersion} must not be lower than previous release ${previousMinAppVersion}.`,
-		);
-	}
 	const keys = new Set([...Object.keys(input.previousVersions), ...Object.keys(input.versions)]);
 	const drift = [...keys]
 		.filter(
@@ -505,10 +469,9 @@ function assertHistoryMatchesRelease(input) {
 
 /**
  * Cross-checks the base of a release against the previous published tag: the
- * compatibility floor may only rise, and the recorded version history must be
- * byte-identical (versions.json is append-only and only a release PR touches it,
- * so between two releases it cannot change). Defends against silent rewrites of
- * old history or a lowered minAppVersion slipped in between releases.
+ * recorded version history must be identical (versions.json is append-only and
+ * only a release PR touches it, so between two releases it cannot change).
+ * Defends against silent rewrites of old history.
  * @param {{ previousRoot: string; baseRoot: string; config: ReturnType<typeof resolveReleaseConfig> }} options
  */
 export function validatePreviousTagHistory(options) {
@@ -564,9 +527,6 @@ export function validateReleasePr(input, config) {
 	}
 	if (input.branch !== releaseBranch(version)) {
 		throw new Error("Release PR branch/version mismatch.");
-	}
-	if (input.title !== releaseTitle(version)) {
-		throw new Error("Release PR title/version mismatch.");
 	}
 	if (typeof input.repository !== "string" || input.headRepository !== input.repository) {
 		throw new Error("Release PR must originate from this repository.");

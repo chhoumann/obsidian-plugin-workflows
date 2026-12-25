@@ -1,4 +1,5 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
@@ -18,11 +19,6 @@ import {
 
 /** @type {Array<{ type: string; scope?: string; release: "patch" }>} */
 export const DEFAULT_RELEASE_RULES = [{ scope: "deps", type: "build", release: "patch" }];
-
-/** The PR-title gate's default types. The squash-merge commit is the PR title. */
-export const DEFAULT_TITLE_TYPES = [
-	"feat", "fix", "perf", "docs", "style", "refactor", "test", "build", "ci", "chore", "revert", "release",
-];
 
 const RELEASE_RULE_RELEASES = new Set([false, "major", "minor", "patch"]);
 // Flags that, when true, require a breaking-change note or a revert. A false
@@ -183,13 +179,27 @@ export function parseReleasePolicy(raw) {
 	return assertReleaseRules(parsed);
 }
 
-/** @param {string} cwd @param {string[]} args */
+/** Runs a git command that prints one short value. @param {string} cwd @param {string[]} args */
 function git(cwd, args) {
-	return execFileSync("git", args, {
-		cwd,
-		encoding: "utf8",
-		maxBuffer: 10 * 1024 * 1024,
-	}).trim();
+	return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+}
+
+/**
+ * Streams git output whose size grows with the repository, one record at a time.
+ * @param {string} cwd @param {string[]} args @param {string} terminator Ends every record.
+ */
+async function* gitRecords(cwd, args, terminator) {
+	const child = spawn("git", args, { cwd, stdio: ["ignore", "pipe", "inherit"] });
+	const closed = once(child, "close");
+	let pending = "";
+	for await (const chunk of child.stdout.setEncoding("utf8")) {
+		const records = chunk.split(terminator);
+		records[0] = pending + records[0];
+		pending = records.pop();
+		yield* records;
+	}
+	const [code, signal] = await closed;
+	if (code !== 0) throw new Error(`git ${args[0]} failed with ${signal ?? `exit code ${code}`}.`);
 }
 
 /** @param {string} version @param {string} releaseType */
@@ -215,13 +225,12 @@ function repositoryUrl(cwd) {
 }
 
 /** @param {string} cwd @param {string | undefined} expectedVersion */
-function latestStableTag(cwd, expectedVersion) {
-	const output = git(cwd, ["tag", "--merged", "HEAD"]);
-	let tags = output
-		.split("\n")
-		.map((tag) => tag.trim())
-		.filter(isReleaseVersion)
-		.sort((left, right) => compareVersions(right, left));
+async function latestStableTag(cwd, expectedVersion) {
+	let tags = [];
+	for await (const tag of gitRecords(cwd, ["tag", "--merged", "HEAD"], "\n")) {
+		if (isReleaseVersion(tag)) tags.push(tag);
+	}
+	tags.sort((left, right) => compareVersions(right, left));
 	if (expectedVersion) {
 		let expectedTagSha;
 		try {
@@ -246,32 +255,37 @@ function latestStableTag(cwd, expectedVersion) {
 	return tags[0] ?? null;
 }
 
-/** @param {string} cwd @param {string | null} fromTag */
-function commitsSince(cwd, fromTag) {
-	const range = fromTag ? `${fromTag}..HEAD` : "HEAD";
-	const hashes = git(cwd, ["rev-list", range])
-		.split("\n")
-		.map((hash) => hash.trim())
-		.filter(Boolean);
-	return hashes.map((hash) => {
-		const fields = execFileSync(
-			"git",
-			["show", "-s", "--format=%H%x00%aN%x00%aE%x00%aI%x00%cI%x00%D%x00%B", hash],
-			{ cwd, encoding: "utf8", maxBuffer: 1024 * 1024 },
-		).split("\0");
-		if (fields.length !== 7) throw new Error(`Unable to parse release commit ${hash}.`);
-		const [commitHash, authorName, authorEmail, authorDate, committerDate, gitTags, message] =
-			fields;
-		return {
+/**
+ * Reads the commits a release covers, newest first. An expected release has
+ * its version commit at HEAD already; that commit is the release itself, and
+ * the maintainer may have edited its message, so it never counts as a change.
+ * @param {string} cwd @param {string | null} fromTag @param {string | undefined} expectedVersion
+ */
+async function commitsSince(cwd, fromTag, expectedVersion) {
+	const head = expectedVersion ? "HEAD^" : "HEAD";
+	const format = "%H%x00%aN%x00%aE%x00%aI%x00%cI%x00%D%x00%B";
+	const commits = [];
+	let fields = [];
+	// Git forbids NUL in commit messages, and -z ends each commit with one.
+	for await (const field of gitRecords(
+		cwd, ["log", "-z", `--format=${format}`, fromTag ? `${fromTag}..${head}` : head], "\0",
+	)) {
+		fields.push(field);
+		if (fields.length < 7) continue;
+		const [hash, authorName, authorEmail, authorDate, committerDate, gitTags, message] = fields;
+		commits.push({
 			authorDate,
 			authorEmail,
 			authorName,
 			committerDate,
 			gitTags: gitTags.trim(),
-			hash: commitHash,
+			hash,
 			message: message.trim(),
-		};
-	});
+		});
+		fields = [];
+	}
+	if (fields.length > 0) throw new Error(`Unable to parse release commit ${fields[0]}.`);
+	return commits;
 }
 
 /**
@@ -292,7 +306,7 @@ export async function calculateReleasePlan(options) {
 	const expectedVersion = options.expectedVersion
 		? assertReleaseVersion(options.expectedVersion)
 		: undefined;
-	const lastTag = latestStableTag(cwd, expectedVersion);
+	const lastTag = await latestStableTag(cwd, expectedVersion);
 	const currentVersion = validateCurrentVersionFiles(cwd, config).version;
 	if (expectedVersion) {
 		if (currentVersion !== expectedVersion) {
@@ -306,7 +320,7 @@ export async function calculateReleasePlan(options) {
 		);
 	}
 	const previousVersion = lastTag ?? "0.0.0";
-	const commits = commitsSince(cwd, lastTag);
+	const commits = await commitsSince(cwd, lastTag, expectedVersion);
 	const releaseRules =
 		options.releaseRules === undefined
 			? DEFAULT_RELEASE_RULES
@@ -350,24 +364,24 @@ export async function calculateReleasePlan(options) {
  * becomes the squash-merge commit, so a title this accepts is exactly a header
  * the planner reads, and `release` is the bump the title alone cuts under the
  * given policy. A `BREAKING CHANGE:` footer in the squash body can still raise
- * it to major.
+ * it to major. Any type is valid unless the caller restricts `types`.
  * @param {string} title
  * @param {{ types?: string[]; releaseRules?: Array<Record<string, unknown>> }} [options]
  */
 export function checkTitle(title, options = {}) {
-	const types = options.types ?? DEFAULT_TITLE_TYPES;
+	const { types } = options;
 	const releaseRules =
 		options.releaseRules === undefined ? DEFAULT_RELEASE_RULES : assertReleaseRules(options.releaseRules);
-	if (!Array.isArray(types) || types.length === 0 || !types.every((type) => /^\w+$/.test(type))) {
+	if (types && (types.length === 0 || !types.every((type) => /^\w+$/.test(type)))) {
 		throw new Error("Allowed PR title types must be a non-empty list of words.");
 	}
 	const error = new Error(
-		"PR title is not a Conventional Commit header (<type>[(scope)][!]: <subject>). " +
-			`Allowed types: ${types.join(", ")}.`,
+		"PR title is not a Conventional Commit header (<type>[(scope)][!]: <subject>)." +
+			(types ? ` Allowed types: ${types.join(", ")}.` : ""),
 	);
 	if (typeof title !== "string" || /[\r\n]/.test(title)) throw error;
 	const [commit] = parsedCommits([{ message: title }]);
-	if (!commit || !types.includes(commit.type) || !commit.subject?.trim()) throw error;
+	if (!commit?.type || (types && !types.includes(commit.type)) || !commit.subject?.trim()) throw error;
 	return {
 		breaking: commit.notes.length > 0,
 		release: analyzeCommits([{ message: title }], releaseRules) ?? false,
@@ -407,7 +421,7 @@ function checkTitleCommand(argv) {
 	if (options.title === undefined) throw new Error("Missing --title.");
 	const result = checkTitle(options.title, {
 		releaseRules: parseReleasePolicy(options.releasePolicy),
-		types: options.types === undefined ? undefined : parseTypes(options.types),
+		types: options.types ? parseTypes(options.types) : undefined,
 	});
 	console.log(JSON.stringify(result));
 }

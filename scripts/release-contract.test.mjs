@@ -186,11 +186,11 @@ for (const config of [npmConfig, pnpmConfig]) {
 				/must be newer/,
 			);
 
-			await writeJson(path.join(root, "versions.json"), { "2.17.3": "2.0.0" });
+			await writeJson(path.join(root, "versions.json"), { "2.17.2": "1.0.0" });
 			const historyOut = await makeTempRoot("release-bad-history");
 			assert.throws(
 				() => materializeVersionFiles({ baseSha: BASE_SHA, config, out: historyOut, root, version: "2.17.4" }),
-				/must increase/,
+				/does not record 2\.17\.3/,
 			);
 		});
 
@@ -251,8 +251,8 @@ describe("release version contract (npm-only mutations)", () => {
 	}
 });
 
-describe("minAppVersion floor", () => {
-	it("rejects a candidate minAppVersion below the base", async () => {
+describe("candidate minAppVersion", () => {
+	it("rejects a release that changes minAppVersion itself", async () => {
 		const root = await makeTempRoot("floor-base");
 		const out = await makeTempRoot("floor-candidate");
 		await writeVersionFixture(root, npmConfig);
@@ -262,7 +262,7 @@ describe("minAppVersion floor", () => {
 		await writeJson(path.join(out, "manifest.json"), manifest);
 		assert.throws(
 			() => validateVersionFiles({ baseRoot: root, candidateRoot: out, config: npmConfig, version: "2.17.4" }),
-			/must not be lower than base/,
+			/manifest\.json changed outside its version field/,
 		);
 	});
 
@@ -281,50 +281,29 @@ describe("minAppVersion floor", () => {
 	});
 });
 
-describe("pending minAppVersion floor", () => {
-	async function writePendingFixture(root) {
+describe("pending minAppVersion change", () => {
+	async function writePendingFixture(root, minAppVersion) {
 		await writeVersionFixture(root, npmConfig);
 		const manifest = JSON.parse(await fs.readFile(path.join(root, "manifest.json"), "utf8"));
-		manifest.minAppVersion = "1.1.0";
+		manifest.minAppVersion = minAppVersion;
 		await writeJson(path.join(root, "manifest.json"), manifest);
 	}
 
-	it("accepts a manifest floor raised ahead of the next release", async () => {
-		const root = await makeTempRoot("pending-current");
-		await writePendingFixture(root);
-		assert.deepEqual(validateCurrentVersionFiles(root, npmConfig), {
-			minAppVersion: "1.1.0",
-			version: "2.17.3",
+	for (const [change, minAppVersion] of [["raised", "1.1.0"], ["lowered", "0.9.0"]]) {
+		it(`carries a ${change} minAppVersion from the base into the new release entry`, async () => {
+			const root = await makeTempRoot("pending-source");
+			const out = await makeTempRoot("pending-output");
+			await writePendingFixture(root, minAppVersion);
+			assert.deepEqual(validateCurrentVersionFiles(root, npmConfig), { minAppVersion, version: "2.17.3" });
+			materializeVersionFiles({ baseSha: BASE_SHA, config: npmConfig, out, root, version: "2.17.4" });
+			const versions = JSON.parse(await fs.readFile(path.join(out, "versions.json"), "utf8"));
+			assert.deepEqual(versions, { "2.17.3": "1.0.0", "2.17.4": minAppVersion });
+			assert.deepEqual(
+				validateVersionFiles({ baseRoot: root, candidateRoot: out, config: npmConfig, version: "2.17.4" }),
+				{ version: "2.17.4" },
+			);
 		});
-	});
-
-	it("materializes the pending floor into the new release entry", async () => {
-		const root = await makeTempRoot("pending-source");
-		const out = await makeTempRoot("pending-output");
-		await writePendingFixture(root);
-		materializeVersionFiles({ baseSha: BASE_SHA, config: npmConfig, out, root, version: "2.17.4" });
-		const versions = JSON.parse(await fs.readFile(path.join(out, "versions.json"), "utf8"));
-		assert.equal(versions["2.17.4"], "1.1.0");
-		assert.equal(versions["2.17.3"], "1.0.0");
-		assert.deepEqual(
-			validateVersionFiles({ baseRoot: root, candidateRoot: out, config: npmConfig, version: "2.17.4" }),
-			{ version: "2.17.4" },
-		);
-	});
-
-	it("rejects a manifest floor below the released record", async () => {
-		const root = await makeTempRoot("pending-lowered");
-		await writeVersionFixture(root, npmConfig);
-		const manifest = JSON.parse(await fs.readFile(path.join(root, "manifest.json"), "utf8"));
-		manifest.minAppVersion = "0.9.0";
-		await writeJson(path.join(root, "manifest.json"), manifest);
-		assert.throws(() => validateCurrentVersionFiles(root, npmConfig), /must increase/);
-		const out = await makeTempRoot("pending-lowered-out");
-		assert.throws(
-			() => materializeVersionFiles({ baseSha: BASE_SHA, config: npmConfig, out, root, version: "2.17.4" }),
-			/must increase/,
-		);
-	});
+	}
 });
 
 describe("previous tag history", () => {
@@ -338,7 +317,7 @@ describe("previous tag history", () => {
 		await writeJson(path.join(root, "versions.json"), versions ?? { "2.17.3": minAppVersion });
 	}
 
-	it("accepts an unchanged history and a non-decreasing floor", async () => {
+	it("accepts an unchanged history", async () => {
 		const previous = await makeTempRoot("prev-ok");
 		const base = await makeTempRoot("base-ok");
 		await writeTagFixture(previous, { minAppVersion: "1.0.0" });
@@ -349,14 +328,14 @@ describe("previous tag history", () => {
 		);
 	});
 
-	it("rejects a base minAppVersion below the previous tag", async () => {
+	it("accepts a base minAppVersion below the previous tag", async () => {
 		const previous = await makeTempRoot("prev-floor");
 		const base = await makeTempRoot("base-floor");
 		await writeTagFixture(previous, { minAppVersion: "1.5.0", versions: { "2.17.3": "1.0.0" } });
 		await writeTagFixture(base, { minAppVersion: "1.4.0", versions: { "2.17.3": "1.0.0" } });
-		assert.throws(
-			() => validatePreviousTagHistory({ previousRoot: previous, baseRoot: base, config: npmConfig }),
-			/must not be lower than previous release/,
+		assert.deepEqual(
+			validatePreviousTagHistory({ previousRoot: previous, baseRoot: base, config: npmConfig }),
+			{ baseMinAppVersion: "1.4.0", previousMinAppVersion: "1.5.0" },
 		);
 	});
 
@@ -437,9 +416,13 @@ describe("released history in CI", () => {
 		assert.throws(() => validate(root), /0\.3\.3 is absent, released "0\.9\.12"/);
 	});
 
-	it("rejects a manifest floor below the released one", async () => {
-		const root = await writeCommit("lowered-floor", { manifest: { minAppVersion: "1.12.0" } });
-		assert.throws(() => validate(root), /must not be lower than previous release 1\.13\.0/);
+	it("accepts a lowered minAppVersion, but not a released entry rewritten to match", async () => {
+		const lowered = await writeCommit("lowered", { manifest: { minAppVersion: "1.12.0" } });
+		assert.deepEqual(validate(lowered), { baseMinAppVersion: "1.12.0", previousMinAppVersion: "1.13.0" });
+		const rewritten = await writeCommit("lowered-rewrite", {
+			manifest: { minAppVersion: "1.12.0" }, versions: { "0.7.2": "1.12.0" },
+		});
+		assert.throws(() => validate(rewritten), /0\.7\.2 is "1\.12\.0", released "1\.13\.0"/);
 	});
 });
 
@@ -459,7 +442,6 @@ describe("release PR provenance", () => {
 		changedFiles: ["versions.json", "package.json", "manifest.json", "package-lock.json"],
 		headRepository: "chhoumann/PodNotes",
 		repository: "chhoumann/PodNotes",
-		title: "release(version): Release 2.17.4",
 		version: "2.17.4",
 	};
 
@@ -476,7 +458,6 @@ describe("release PR provenance", () => {
 
 	const rejects = [
 		[{ ...validInput, branch: "feature/release" }, /branch\/version/],
-		[{ ...validInput, title: "Release 2.17.4" }, /title\/version/],
 		[{ ...validInput, headRepository: "fork/PodNotes" }, /this repository/],
 		[{ ...validInput, changedFiles: [...validInput.changedFiles, "src/main.ts"] }, /exactly/],
 	];
@@ -495,7 +476,6 @@ describe("merged release validation", () => {
 			changedFiles: [...config.files],
 			headRepository: "chhoumann/PodNotes",
 			repository: "chhoumann/PodNotes",
-			title: `release(version): Release ${version}`,
 			version,
 		};
 	}
@@ -577,8 +557,8 @@ describe("merged release validation", () => {
 	it("rejects tampered release PR provenance", async () => {
 		const options = await makeMergedFixture(npmConfig);
 		assert.throws(
-			() => validateMergedRelease({ ...options, prInput: { ...options.prInput, title: "Release 2.17.4" } }),
-			/title\/version/,
+			() => validateMergedRelease({ ...options, prInput: { ...options.prInput, branch: "release/2.17.5" } }),
+			/branch\/version/,
 		);
 		assert.throws(
 			() =>

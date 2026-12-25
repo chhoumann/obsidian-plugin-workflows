@@ -14,26 +14,67 @@ export const clock = {
 };
 
 /**
- * Bounded retry for read-only calls: a transient 5xx must not strand a release
- * the maintainer already merged. Four attempts with 1, 2 and 3 second pauses
- * ride out a short API incident. Writes are never retried.
+ * Pauses that start at one second and double. Doubling needs no attempt or
+ * delay cap: the next pause is never much longer than the wait so far, and
+ * cancelling the job ends the process.
+ * @returns {(reason: string, minimumMs?: number) => Promise<void>}
+ */
+function backoff() {
+	let delay = 1000;
+	return async (reason, minimumMs = 0) => {
+		const ms = Math.max(delay, minimumMs);
+		console.log(`${reason}; checking again in ${ms / 1000}s.`);
+		await clock.sleep(ms);
+		delay *= 2;
+	};
+}
+
+/**
+ * The delay a Retry-After header asks for, in either of its two HTTP forms.
+ * @param {string | number} value Seconds or an HTTP date.
+ */
+function retryAfterMs(value) {
+	const seconds = Number(value);
+	return (Number.isNaN(seconds) ? Date.parse(String(value)) - Date.now() : seconds * 1000) || 0;
+}
+
+/**
+ * Retries a read until it succeeds: a transient 5xx must not strand a release
+ * the maintainer already merged. A rate-limited response that carries
+ * Retry-After is retried too. Any other failure is final, and writes are never
+ * retried.
  * @template T
  * @param {() => Promise<T>} read
  * @returns {Promise<T>}
  */
 export async function retryRead(read) {
-	let lastError;
-	for (let attempt = 0; attempt < 4; attempt += 1) {
+	const pause = backoff();
+	for (;;) {
 		try {
 			return await read();
 		} catch (error) {
-			const status = /** @type {{ status?: number }} */ (error)?.status ?? 0;
-			if (status < 500 || status > 599) throw error;
-			lastError = error;
-			if (attempt < 3) await clock.sleep(1000 * (attempt + 1));
+			const { status = 0, response } = /** @type {any} */ (error) ?? {};
+			const retryAfter = response?.headers?.["retry-after"];
+			if (status < 500 && retryAfter === undefined) throw error;
+			await pause(`GitHub answered a read with ${status}`, retryAfter === undefined ? 0 : retryAfterMs(retryAfter));
 		}
 	}
-	throw lastError;
+}
+
+/**
+ * Reads until GitHub's replicas show a write that already succeeded. `read`
+ * throws when the state can no longer converge.
+ * @template T
+ * @param {string} what @param {() => Promise<T>} read @param {(value: T) => boolean} converged
+ * @returns {Promise<T>}
+ */
+export async function waitFor(what, read, converged) {
+	const pause = backoff();
+	for (;;) {
+		const value = await read();
+		if (converged(value)) return value;
+		await pause(`Waiting for ${what}`);
+	}
 }
 
 /**

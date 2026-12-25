@@ -24,9 +24,9 @@ import { assertBranchNamespaceFree, getBranchSha, getRef } from "./release-githu
  * @typedef {import("./release-github.mjs").Repo} Repo
  */
 
-// GitHub caps PR bodies at 65536 characters; this leaves headroom for the
-// fixed lines around the notes.
-const MAX_NOTES_LENGTH = 60000;
+// GitHub rejects a longer PR body.
+const MAX_BODY_LENGTH = 65536;
+const TRUNCATION_NOTICE = "\n\n_Notes truncated; the published GitHub release carries the full notes._";
 
 /**
  * @param {{ github: GitHub; repo: Repo; targetSha: string; defaultBranch: string }} options
@@ -122,23 +122,22 @@ function isGeneratedReleaseCommit(commit, expected) {
 
 /** @param {string} plugin @param {string} version @param {string} baseSha @param {string} defaultBranch @param {string} notes */
 function releasePrBody(plugin, version, baseSha, defaultBranch, notes) {
-	let bodyNotes = notes;
-	if (bodyNotes.length > MAX_NOTES_LENGTH) {
-		const cut = bodyNotes.lastIndexOf("\n", MAX_NOTES_LENGTH);
-		bodyNotes =
-			`${bodyNotes.slice(0, cut > 0 ? cut : MAX_NOTES_LENGTH)}\n\n` +
-			"_Notes truncated; the published GitHub release carries the full notes._";
-	}
-	return [
-		`Prepare ${plugin} ${version} from tested ${defaultBranch} commit \`${baseSha}\`.`,
-		"",
-		bodyNotes,
-		"",
-		"This machine-generated PR changes only the synchronized version files.",
-		"Merge it manually after the required checks pass.",
-		"",
-		releasePrMarker(plugin, version, baseSha),
-	].join("\n");
+	const render = (/** @type {string} */ bodyNotes) =>
+		[
+			`Prepare ${plugin} ${version} from tested ${defaultBranch} commit \`${baseSha}\`.`,
+			"",
+			bodyNotes,
+			"",
+			"This machine-generated PR changes only the synchronized version files.",
+			"Merge it manually after the required checks pass.",
+			"",
+			releasePrMarker(plugin, version, baseSha),
+		].join("\n");
+	const body = render(notes);
+	if (body.length <= MAX_BODY_LENGTH) return body;
+	const budget = MAX_BODY_LENGTH - render(TRUNCATION_NOTICE).length;
+	const cut = notes.lastIndexOf("\n", budget);
+	return render(notes.slice(0, cut > 0 ? cut : budget) + TRUNCATION_NOTICE);
 }
 
 /**
@@ -191,7 +190,6 @@ export async function openReleasePr({ github, repo, core, root, inputs }) {
 	const { data: tree } = await github.rest.git.createTree({
 		...repo, base_tree: baseCommit.tree.sha, tree: treeItems,
 	});
-	const title = releaseTitle(version);
 	const { data: commit } = await github.rest.git.createCommit({
 		...repo,
 		message: releaseCommitMessage(plugin, version, baseSha),
@@ -241,15 +239,6 @@ export async function openReleasePr({ github, repo, core, root, inputs }) {
 				await github.rest.git.deleteRef({ ...repo, ref });
 				branchExists = false;
 				pullToUpdate = undefined;
-			} else if (!pullToUpdate.draft) {
-				await github.graphql(
-					`mutation ConvertReleasePrToDraft($id: ID!) {
-						convertPullRequestToDraft(input: { pullRequestId: $id }) {
-							pullRequest { isDraft }
-						}
-					}`,
-					{ id: pullToUpdate.node_id },
-				);
 			}
 		}
 		if (branchExists) {
@@ -262,8 +251,8 @@ export async function openReleasePr({ github, repo, core, root, inputs }) {
 
 	const body = releasePrBody(plugin, version, baseSha, defaultBranch, notes);
 	const { data: pull } = pullToUpdate
-		? await github.rest.pulls.update({ ...repo, pull_number: pullToUpdate.number, base: defaultBranch, title, body })
-		: await github.rest.pulls.create({ ...repo, base: defaultBranch, head: branch, title, body, draft: true });
+		? await github.rest.pulls.update({ ...repo, pull_number: pullToUpdate.number, base: defaultBranch, body })
+		: await github.rest.pulls.create({ ...repo, base: defaultBranch, head: branch, title: releaseTitle(version), body, draft: true });
 	core.notice(`Release PR #${pull.number}: ${pull.html_url}`);
 
 	// A version bump while a release PR stands (a fix-series PR is open, then a

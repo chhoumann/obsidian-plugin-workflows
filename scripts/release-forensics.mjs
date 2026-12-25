@@ -14,7 +14,6 @@ import {
 	releaseBranchVersion,
 	releaseCommitMessage,
 	releasePrMarkerBases,
-	releaseTitle,
 	resolveReleaseConfig,
 	validateReleasePr,
 } from "./release-contract.mjs";
@@ -68,8 +67,8 @@ export async function validateMergedReleasePr({ github, repo, pullNumber, inputs
 		github.paginate(github.rest.pulls.listFiles, { ...repo, pull_number: pullNumber, per_page: 100 }),
 	);
 	const changedFiles = files.map((/** @type {{ filename: string }} */ file) => file.filename).sort();
-	// The contract owns the PR shape: base branch, head repository, branch,
-	// title and the exact version-file set.
+	// The contract owns the PR shape: base branch, head repository, branch
+	// and the exact version-file set.
 	validateReleasePr(
 		{
 			baseRef: pull.base.ref,
@@ -78,7 +77,6 @@ export async function validateMergedReleasePr({ github, repo, pullNumber, inputs
 			defaultBranch: inputs.defaultBranch,
 			headRepository: pull.head.repo?.full_name ?? "",
 			repository,
-			title: pull.title,
 			version,
 		},
 		config,
@@ -109,13 +107,8 @@ export async function validateMergedReleasePr({ github, repo, pullNumber, inputs
 	if (releaseCommit.parents.length !== 1 || releaseCommit.parents[0].sha !== baseSha) {
 		throw new Error(`${pr} was not squash-merged directly onto its recorded base.`);
 	}
-	// GitHub's "Default to pull request title" squash setting omits the " (#N)"
-	// suffix; both subjects are generated, so both are accepted.
-	const title = releaseTitle(version);
-	const mergeSubject = releaseCommit.message.split("\n", 1)[0];
-	if (mergeSubject !== title && mergeSubject !== `${title} (#${pullNumber})`) {
-		throw new Error(`${pr} merge commit message is invalid.`);
-	}
+	// The maintainer may edit the squash message, so the parent and tree alone
+	// bind the merge to the validated head.
 	if (releaseCommit.tree.sha !== headCommit.tree.sha) {
 		throw new Error(`${pr} merge tree does not match its validated head tree.`);
 	}
@@ -215,7 +208,6 @@ export async function validateRelease({ github, repo, core, inputs, event, tempD
 		defaultBranch: inputs.defaultBranch,
 		headRepository: pull.head.repo?.full_name ?? "",
 		repository: `${repo.owner}/${repo.repo}`,
-		title: pull.title,
 		version,
 	};
 	fs.writeFileSync(path.join(tempDir, "release-pr.json"), `${JSON.stringify(prInput, null, 2)}\n`, { flag: "wx" });
