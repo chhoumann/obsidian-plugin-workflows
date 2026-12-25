@@ -32,7 +32,7 @@ A consumer references a workflow by path and pins a ref:
 ```yaml
 jobs:
   ci:
-    uses: chhoumann/obsidian-plugin-workflows/.github/workflows/ci.yml@5e721525775ffc0461c9628e0ad05c50315356af # v5.2.0
+    uses: chhoumann/obsidian-plugin-workflows/.github/workflows/ci.yml@e39c3281b3a6bbc37ce7430ea3a37c712c8eb2c0 # v6.0.0
     with:
       package-manager: pnpm
 ```
@@ -496,12 +496,12 @@ per-file guide in [`templates/README.md`](./templates/README.md):
 Consumers pin a commit SHA with a version comment, so every release needs an
 immutable semver tag for that comment and for Dependabot to compare against.
 
-- Tag each release `v5.0.0`, `v5.1.0`, ... The "Immutable release tags" ruleset
+- Tag each release `v6.0.0`, `v6.1.0`, ... The "Immutable release tags" ruleset
   blocks moving or deleting any `v*.*.*` tag.
-- Keep the major tag (`v5`) pointed at the latest compatible release for anyone
-  still on tag pins: `git tag -f v5 v5.2.0 && git push -f origin v5`.
-- Cut `v6` only for a breaking change to a workflow's input surface or behavior.
-  Leave `v5` in place so unmigrated consumers keep working, then migrate them.
+- Keep the major tag (`v6`) pointed at the latest compatible release for anyone
+  still on tag pins: `git tag -f v6 v6.0.0 && git push -f origin v6`.
+- Cut `v7` only for a breaking change to a workflow's input surface or behavior.
+  Leave `v6` in place so unmigrated consumers keep working, then migrate them.
 
 ## Migration checklist (CI and quality workflows)
 
