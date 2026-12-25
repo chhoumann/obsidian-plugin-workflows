@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
     review:
-        uses: chhoumann/obsidian-plugin-workflows/.github/workflows/obsidian-review.yml@c9b4d641ccc0b2ce7aa8e59032ab38a622a5d343 # v5.3.0
+        uses: chhoumann/obsidian-plugin-workflows/.github/workflows/obsidian-review.yml@e39c3281b3a6bbc37ce7430ea3a37c712c8eb2c0 # v6.0.0
         with:
             package-manager: pnpm
             node-version: "24"
