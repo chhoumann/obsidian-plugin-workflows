@@ -1,11 +1,9 @@
 name: Obsidian review
 
-# Reusable PR check for the Obsidian community directory review findings that a
-# plugin's own lint setup misses: five type-aware eslint-plugin-obsidianmd rules
-# (no-unsupported-api, no-plugin-as-component, no-static-styles-assignment as
-# errors; no-misused-promises, prefer-create-el as warnings), the manifest,
-# versions.json and root license checks, and the directory's Stylelint profile
-# for shipped CSS. Errors fail the job; warnings are annotations only.
+# Reusable PR check that runs the Obsidian community directory review on the
+# whole repository: the directory's type-aware ESLint profile and Stylelint
+# profile, with its ignore list, and the manifest, versions.json and root
+# license checks. Errors fail the job; warnings are annotations only.
 #
 # The review toolkit comes from this workflow's own commit and installs from its
 # own lockfile in RUNNER_TEMP, so the caller's lint setup, pnpm config and
@@ -34,16 +32,6 @@ on:
                 type: string
                 required: false
                 default: "."
-            source-globs:
-                description: "TypeScript sources to check, one glob per line, relative to working-directory. Test files are skipped."
-                type: string
-                required: false
-                default: "src/**/*.{ts,tsx}"
-            css-files:
-                description: "CSS files the plugin ships, one per line, relative to working-directory. Missing files are skipped."
-                type: string
-                required: false
-                default: "styles.css"
         outputs:
             errors:
                 description: "Number of errors the review found."
@@ -125,19 +113,10 @@ jobs:
               id: review
               env:
                   WORKING_DIRECTORY: ${{ inputs.working-directory }}
-                  SOURCE_GLOBS: ${{ inputs.source-globs }}
-                  CSS_FILES: ${{ inputs.css-files }}
               run: |
                   REPORT="$RUNNER_TEMP/obsidian-review.json"
-                  ARGS=(--root "$WORKING_DIRECTORY" --json "$REPORT")
-                  while read -r GLOB; do
-                      [ -n "$GLOB" ] && ARGS+=(--source "$GLOB")
-                  done <<< "$SOURCE_GLOBS"
-                  while read -r FILE; do
-                      [ -n "$FILE" ] && ARGS+=(--css "$FILE")
-                  done <<< "$CSS_FILES"
                   STATUS=0
-                  node "$RUNNER_TEMP/obsidian-review-toolkit/review.mjs" "${ARGS[@]}" || STATUS=$?
+                  node "$RUNNER_TEMP/obsidian-review-toolkit/review.mjs" --root "$WORKING_DIRECTORY" --json "$REPORT" || STATUS=$?
                   if [ -f "$REPORT" ]; then
                       echo "errors=$(jq .errors "$REPORT")" >> "$GITHUB_OUTPUT"
                       echo "warnings=$(jq .warnings "$REPORT")" >> "$GITHUB_OUTPUT"

@@ -20,14 +20,7 @@ concurrency:
 
 jobs:
     review:
-        uses: chhoumann/obsidian-plugin-workflows/.github/workflows/obsidian-review.yml@5e721525775ffc0461c9628e0ad05c50315356af # v5.2.0
+        uses: chhoumann/obsidian-plugin-workflows/.github/workflows/obsidian-review.yml@c9b4d641ccc0b2ce7aa8e59032ab38a622a5d343 # v5.3.0
         with:
             package-manager: pnpm
             node-version: "24"
-            # Defaults: the plugin root, src/**/*.{ts,tsx}, and styles.css.
-            # Point css-files at the source stylesheet when styles.css is a
-            # build output.
-            source-globs: |
-                src/**/*.{ts,tsx}
-            css-files: |
-                styles.css

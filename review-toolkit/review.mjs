@@ -1,65 +1,38 @@
 #!/usr/bin/env node
-// Runs the Obsidian community directory checks that a plugin's own Oxlint or
-// ESLint setup misses: five type-aware eslint-plugin-obsidianmd rules, the
-// manifest, versions.json and license checks, and the Stylelint profile for
-// shipped CSS. Errors fail the run; warnings are advisory.
+// Runs the Obsidian community directory review on a plugin repository: the
+// directory's type-aware ESLint profile and Stylelint profile over the whole
+// tree, and the manifest, versions.json and license checks. Errors fail the
+// run; warnings are advisory.
 //
-//   node review.mjs [--root <plugin dir>] [--source <glob>]... [--css <file>]... [--json <file>]
+//   node review.mjs [--root <plugin dir>] [--json <file>]
 //
-// Exit codes: 0 no errors, 1 errors or files that could not be analyzed,
-// 2 the review could not run.
+// Exit codes: 0 no errors, 1 errors, 2 the review could not run.
 
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { ESLint } from "eslint";
-import obsidianmd from "eslint-plugin-obsidianmd";
 import stylelint from "stylelint";
-import tseslint from "typescript-eslint";
 import { checkMetadata } from "./metadata.mjs";
+import { IGNORES, eslintConfig } from "./sources.mjs";
 import { stylelintConfig } from "./styles.mjs";
-
-// Rule errors block; the promise and DOM helper rules are advisory. These five
-// cover the type-aware review findings the syntax-only obsidian-policy rules
-// cannot see.
-const RULES = {
-	"obsidianmd/no-unsupported-api": "error",
-	"obsidianmd/no-plugin-as-component": "error",
-	"obsidianmd/no-static-styles-assignment": "error",
-	"obsidianmd/no-misused-promises": "warn",
-	"obsidianmd/prefer-create-el": "warn",
-};
-
-const TEST_IGNORES = ["**/*.test.*", "**/*.spec.*", "**/tests/**", "**/__tests__/**", "**/__mocks__/**"];
 
 class SetupError extends Error {}
 
 /** @typedef {{ check: string; rule: string; severity: "error" | "warning"; message: string; file: string; line?: number; column?: number }} Finding */
 
-async function lintSources(root, sources, minAppVersion) {
-	const rules = { ...RULES };
-	if (minAppVersion) rules["obsidianmd/no-unsupported-api"] = ["error", { minAppVersion }];
+async function lintSources(root, minAppVersion) {
+	// The plugin reads manifest.json from the working directory when it loads.
+	const { default: obsidianmd } = await import("eslint-plugin-obsidianmd");
 	const eslint = new ESLint({
 		cwd: root,
 		overrideConfigFile: true,
 		cache: false,
 		errorOnUnmatchedPattern: false,
-		overrideConfig: [
-			{
-				files: ["**/*.{ts,tsx}"],
-				ignores: TEST_IGNORES,
-				languageOptions: {
-					parser: tseslint.parser,
-					parserOptions: { projectService: true, tsconfigRootDir: root },
-				},
-				linterOptions: { reportUnusedDisableDirectives: "off" },
-				plugins: { obsidianmd },
-				rules,
-			},
-		],
+		overrideConfig: eslintConfig(obsidianmd, root, minAppVersion),
 	});
-	const results = await eslint.lintFiles(sources);
+	const results = await eslint.lintFiles(["."]);
 	/** @type {Finding[]} */
 	const findings = [];
 	for (const result of results) {
@@ -67,7 +40,8 @@ async function lintSources(root, sources, minAppVersion) {
 			findings.push({
 				check: "eslint",
 				rule: message.fatal ? "parse-error" : (message.ruleId ?? "eslint"),
-				severity: message.fatal || message.severity === 2 ? "error" : "warning",
+				// The directory cannot analyze such a file either, and does not reject the plugin for it.
+				severity: !message.fatal && message.severity === 2 ? "error" : "warning",
 				message: message.fatal ? `Could not analyze this file: ${message.message}` : message.message.replace(/\s+/g, " "),
 				file: result.filePath,
 				line: message.line,
@@ -75,13 +49,19 @@ async function lintSources(root, sources, minAppVersion) {
 			});
 		}
 	}
-	return { files: results.length, findings };
+	const analyzed = results.filter((result) => /\.[jt]sx?$/.test(result.filePath) && result.fatalErrorCount === 0);
+	return { files: analyzed.length, findings };
 }
 
-async function lintStyles(root, cssFiles, minAppVersion) {
-	const files = cssFiles.map((file) => path.resolve(root, file)).filter((file) => fs.existsSync(file));
-	if (files.length === 0) return { files: 0, findings: [] };
-	const { results } = await stylelint.lint({ files, cwd: root, config: stylelintConfig(minAppVersion), cache: false });
+async function lintStyles(root, minAppVersion) {
+	const { results } = await stylelint.lint({
+		// The directory skips dist and build folders at any depth for CSS.
+		files: ["**/*.css", ...[...IGNORES, "**/dist/**", "**/build/**"].map((pattern) => `!${pattern}`)],
+		cwd: root,
+		config: stylelintConfig(minAppVersion),
+		cache: false,
+		allowEmptyInput: true,
+	});
 	/** @type {Finding[]} */
 	const findings = [];
 	for (const result of results) {
@@ -91,13 +71,13 @@ async function lintStyles(root, cssFiles, minAppVersion) {
 				rule: warning.rule ?? "parse-error",
 				severity: warning.severity === "error" || !warning.rule ? "error" : "warning",
 				message: warning.text.replace(/ \([^()]+\)$/, ""),
-				file: result.source ?? files[0],
+				file: result.source ?? root,
 				line: warning.line,
 				column: warning.column,
 			});
 		}
 	}
-	return { files: files.length, findings };
+	return { files: results.length, findings };
 }
 
 function readManifest(root) {
@@ -122,24 +102,23 @@ function requireObsidianTypings(root) {
 }
 
 /**
- * @param {{ root: string; sources: string[]; css: string[] }} options
+ * @param {string} root
  * @returns {Promise<{ files: { eslint: number; stylelint: number }; findings: Finding[] }>}
  */
-async function review({ root, sources, css }) {
+async function review(root) {
 	if (!fs.existsSync(path.join(root, "manifest.json"))) {
 		throw new SetupError(`No manifest.json in ${root}. Point --root at the plugin's root directory.`);
 	}
 	requireObsidianTypings(root);
 	const { minAppVersion } = readManifest(root);
 	const minApp = typeof minAppVersion === "string" ? minAppVersion : undefined;
-	// eslint-plugin-obsidianmd reads manifest.json from the working directory.
 	process.chdir(root);
-	const eslint = await lintSources(root, sources, minApp);
+	const eslint = await lintSources(root, minApp);
 	if (eslint.files === 0) {
-		throw new SetupError(`No TypeScript files match ${sources.join(", ")} in ${root}. Pass the plugin's source globs with --source.`);
+		throw new SetupError(`Could not analyze any source file in ${root}. The review needs a tsconfig.json that includes the plugin's sources.`);
 	}
 	const metadata = checkMetadata(root).map((finding) => ({ check: "metadata", ...finding, file: path.join(root, finding.file) }));
-	const styles = await lintStyles(root, css, minApp);
+	const styles = await lintStyles(root, minApp);
 	return {
 		files: { eslint: eslint.files, stylelint: styles.files },
 		findings: [...eslint.findings, ...metadata, ...styles.findings],
@@ -149,14 +128,13 @@ async function review({ root, sources, css }) {
 const escapeData = (value) => value.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A");
 const escapeProperty = (value) => escapeData(value).replaceAll(":", "%3A").replaceAll(",", "%2C");
 
-function report(result, base, sources, css) {
+function report(result, base) {
 	const relative = (file) => path.relative(base, file) || ".";
 	const sorted = [...result.findings].sort(
 		(a, b) => a.file.localeCompare(b.file) || (a.line ?? 0) - (b.line ?? 0) || (a.column ?? 0) - (b.column ?? 0),
 	);
 	const lines = [
-		`Obsidian review: ${Object.keys(RULES).length} type-aware rules on ${result.files.eslint} files (${sources.join(", ")}), ` +
-			`plugin metadata, Stylelint on ${result.files.stylelint} of ${css.length} CSS files (${css.join(", ")}).`,
+		`Obsidian review: ESLint on ${result.files.eslint} source files, Stylelint on ${result.files.stylelint} CSS files, plugin metadata.`,
 	];
 	for (const finding of sorted) {
 		const location = `${relative(finding.file)}${finding.line ? `:${finding.line}:${finding.column ?? 1}` : ""}`;
@@ -178,24 +156,20 @@ export async function runReview(args, base = process.cwd()) {
 		args,
 		options: {
 			root: { type: "string", default: "." },
-			source: { type: "string", multiple: true },
-			css: { type: "string", multiple: true },
 			json: { type: "string" },
 		},
 	});
 	const cwd = process.cwd();
 	const root = path.resolve(base, values.root);
-	const sources = values.source?.length ? values.source : ["src/**/*.{ts,tsx}"];
-	const css = values.css?.length ? values.css : ["styles.css"];
 	// The pinned caniuse data is the point of the pin; its age notice is noise.
 	process.env.BROWSERSLIST_IGNORE_OLD_DATA = "1";
 	let result;
 	try {
-		result = await review({ root, sources, css });
+		result = await review(root);
 	} finally {
 		process.chdir(cwd);
 	}
-	const { text, errors, warnings } = report(result, base, sources, css);
+	const { text, errors, warnings } = report(result, base);
 	if (values.json) {
 		const findings = result.findings.map((finding) => ({ ...finding, file: path.relative(base, finding.file) }));
 		fs.writeFileSync(path.resolve(base, values.json), `${JSON.stringify({ errors, warnings, files: result.files, findings }, null, "\t")}\n`);

@@ -73,6 +73,49 @@ function found(report, severity) {
 		.sort();
 }
 
+describe("repository scope", () => {
+	// MetaEdit 1.12.3: the directory delisted the plugin for innerHTML
+	// assignments in its docs site, outside src/ and with its own tsconfig.
+	it("reports innerHTML in a website folder (MetaEdit 1.12.3)", async (t) => {
+		const root = plugin(t, {
+			"website/tsconfig.json": { extends: "astro/tsconfigs/strict", include: ["src/**/*.ts"] },
+			"website/src/landing/demo.ts": `export function show(panel: HTMLElement, html: string): void {
+	panel.innerHTML = html;
+}
+`,
+		});
+		const { status, report, stdout } = await review(root);
+		assert.equal(status, 1, stdout);
+		assert.deepEqual(found(report, "error"), ["website/src/landing/demo.ts:2 no-unsanitized/property"]);
+		assert.deepEqual(found(report, "warning"), ["website/src/landing/demo.ts:2 @microsoft/sdl/no-inner-html"]);
+	});
+
+	it("skips the paths the directory ignores", async (t) => {
+		const code = 'document.body.innerHTML = location.hash;\n';
+		const css = '.b { background: url("https://example.com/a.png"); }\n';
+		const ignored = ["src/main.test.ts", "src/__tests__/a.ts", "tests/a.ts", "docs/src/a.ts", "scripts/tool.ts", "dist/a.ts", "website/vite.config.ts", "tool.mjs"];
+		const root = plugin(t, {
+			...Object.fromEntries(ignored.map((file) => [file, code])),
+			"docs/site.css": css,
+			"dist/a.css": css,
+			"website/build/a.css": css,
+			"node_modules/dep/a.css": css,
+		});
+		const { status, report, stdout } = await review(root);
+		assert.equal(status, 0, stdout);
+		assert.deepEqual(report.findings, []);
+		assert.deepEqual(report.files, { eslint: 1, stylelint: 0 });
+	});
+
+	it("warns about a source file no TypeScript project includes", async (t) => {
+		const { status, report, stdout } = await review(plugin(t, { "tools/orphan.js": "export const orphan = 1;\n" }));
+		assert.equal(status, 0, stdout);
+		assert.deepEqual(found(report, "warning"), ["tools/orphan.js parse-error"]);
+		assert.match(stdout, /tools\/orphan\.js {2}warning {2}parse-error {2}Could not analyze this file: .*project service/);
+		assert.equal(report.files.eslint, 1);
+	});
+});
+
 describe("type-aware rules", () => {
 	// QuickAdd 2.35.1: eleven setCssStyles calls with unquoted keys and fixed
 	// values, which eslint-plugin-obsidianmd 0.4.1 did not inspect.
@@ -109,7 +152,7 @@ export default class ReviewFixture extends Plugin {
 	// MetaEdit 1.12.1: subscribed to the 1.16.0 property-menu event with a
 	// 1.13.4 floor. The older rule collapsed Workspace.on overloads to 0.10.2.
 	it("reports a property-menu subscription below 1.16.0 (MetaEdit 1.12.1)", async (t) => {
-		const source = (guarded) => `import { Plugin, requireApiVersion } from "obsidian";
+		const source = (guarded) => `import { Plugin${guarded ? ", requireApiVersion" : ""} } from "obsidian";
 
 export default class ReviewFixture extends Plugin {
 	onload(): void {
@@ -163,7 +206,7 @@ export default class ReviewFixture extends Plugin {
 
 export default class ReviewFixture extends Plugin {
 	onload(): void {
-		document.body.createEl("div", { cls: "fixture" });
+		activeDocument.body.createEl("div", { cls: "fixture" });
 		this.addRibbonIcon("dice", "Save", async () => {
 			await this.saveData({});
 		});
@@ -175,25 +218,6 @@ export default class ReviewFixture extends Plugin {
 		assert.equal(status, 0, stdout);
 		assert.deepEqual(found(report, "warning"), ["src/main.ts:5 obsidianmd/prefer-create-el"]);
 		assert.equal(report.errors, 0);
-	});
-
-	it("skips test files and sources outside the globs", async (t) => {
-		const bad = 'import { Component, MarkdownRenderer } from "obsidian";\nvoid MarkdownRenderer.render(null!, "", document.body, "", new Component());\n';
-		const root = plugin(t, { "src/main.test.ts": bad, "src/__tests__/a.ts": bad, "scripts/tool.ts": bad });
-		const { status, report, stdout } = await review(root);
-		assert.equal(status, 0, stdout);
-		assert.equal(report.files.eslint, 1);
-	});
-
-	it("fails on a source file the TypeScript project does not include", async (t) => {
-		const root = plugin(t, {
-			"tsconfig.json": { compilerOptions: { strict: true, skipLibCheck: true }, files: ["src/main.ts"] },
-			"src/orphan.ts": "export const orphan = 1;\n",
-		});
-		const { status, report, stdout } = await review(root);
-		assert.equal(status, 1, stdout);
-		assert.deepEqual(found(report, "error"), ["src/orphan.ts parse-error"]);
-		assert.match(stdout, /src\/orphan\.ts {2}error {2}parse-error {2}Could not analyze this file: .*project service/);
 	});
 });
 
@@ -254,22 +278,19 @@ describe("Stylelint profile", () => {
 		assert.equal(report.files.stylelint, 1);
 	});
 
-	it("fails on external URLs and checks only the CSS files it is given", async (t) => {
+	it("fails on external URLs in any reviewed CSS file", async (t) => {
 		const root = plugin(t, {
 			"styles.css": ".a { color: red; }\n",
-			"src/styles.css": '.b { background: url("https://example.com/a.png"); }\n',
+			"website/src/site.css": '.b { background: url("https://example.com/a.png"); }\n',
 		});
-		const shipped = await review(root);
-		assert.equal(shipped.status, 0);
-		assert.deepEqual(found(shipped.report, "warning"), ["styles.css:1 color-named"]);
-
-		const source = await review(root, "--css", "src/styles.css", "--css", "missing.css");
-		assert.equal(source.status, 1);
-		assert.deepEqual(found(source.report, "error"), [
-			"src/styles.css:1 function-url-scheme-allowed-list",
-			"src/styles.css:1 function-url-scheme-disallowed-list",
+		const { status, report } = await review(root);
+		assert.equal(status, 1);
+		assert.deepEqual(found(report, "warning"), ["styles.css:1 color-named"]);
+		assert.deepEqual(found(report, "error"), [
+			"website/src/site.css:1 function-url-scheme-allowed-list",
+			"website/src/site.css:1 function-url-scheme-disallowed-list",
 		]);
-		assert.equal(source.report.files.stylelint, 1);
+		assert.equal(report.files.stylelint, 2);
 	});
 });
 
@@ -300,16 +321,16 @@ export default class ReviewFixture extends Plugin {
 		assert.deepEqual(fs.readdirSync(root).sort(), [".stylelintrc.json", "LICENSE", "eslint.config.mjs", "manifest.json", "node_modules", "package.json", "src", "styles.css", "tsconfig.json", "versions.json"]);
 	});
 
-	it("refuses to run without the obsidian typings or matching sources", (t) => {
+	it("refuses to run without the obsidian typings or a TypeScript project", (t) => {
 		const root = plugin(t);
 		fs.rmSync(path.join(root, "node_modules"), { recursive: true });
 		const untyped = reviewCli(root);
 		assert.equal(untyped.status, 2);
 		assert.match(untyped.stderr, /Could not resolve obsidian\/obsidian\.d\.ts .* Install the plugin's dependencies/);
 
-		const empty = reviewCli(plugin(t), "--source", "lib/**/*.ts");
+		const empty = reviewCli(plugin(t, { "tsconfig.json": null }));
 		assert.equal(empty.status, 2);
-		assert.match(empty.stderr, /No TypeScript files match lib\/\*\*\/\*\.ts/);
+		assert.match(empty.stderr, /Could not analyze any source file .* needs a tsconfig\.json/);
 	});
 
 	it("prints GitHub annotations with paths relative to the working directory", (t) => {
