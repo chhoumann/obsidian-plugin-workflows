@@ -130,6 +130,16 @@ describe("validateRelease", () => {
 		);
 	});
 
+	it("accepts an edited PR title and squash subject over the validated tree", async () => {
+		const fx = mergedRelease();
+		fx.pull.title = "Ship threads";
+		fx.gh.commits.get(fx.merge).message = "feat!: ship threads";
+		const { result } = await validate(fx);
+		assert.deepEqual(result, { baseSha: fx.base, releaseSha: fx.merge, version: VERSION });
+		fx.gh.commits.get(fx.merge).tree = "other-tree";
+		await assert.rejects(validate(fx), /merge tree does not match its validated head tree/);
+	});
+
 	it("peels an annotated previous tag to its commit", async () => {
 		const fx = mergedRelease();
 		const tagObject = sha("annotated 1.0.0");
@@ -138,16 +148,11 @@ describe("validateRelease", () => {
 		await validate(fx);
 	});
 
-	it("retries a transient 5xx on reads and gives up after four attempts", async () => {
+	it("rides out a long run of 5xx reads with doubling pauses", async () => {
 		const fx = mergedRelease();
-		fx.gh.failNext("pulls.get", 502, 503);
+		fx.gh.failNext("pulls.get", 502, 503, 500, 500, 500, 504);
 		await validate(fx);
-		assert.deepEqual(sleeps, [1000, 2000]);
-
-		const down = mergedRelease();
-		down.gh.failNext("repos.getContent", 500, 500, 500, 500);
-		await assert.rejects(validate(down), (error) => error.status === 500);
-		assert.equal(down.gh.callNames().filter((name) => name === "repos.getContent").length, 4);
+		assert.deepEqual(sleeps, [1000, 2000, 4000, 8000, 16000, 32000]);
 
 		const missing = mergedRelease();
 		missing.gh.failNext("pulls.get", 404);
@@ -162,14 +167,12 @@ describe("validateRelease", () => {
 		["a non-release branch", (fx) => (fx.pull.head.ref = "release/1.1"), /does not use a valid release branch/],
 		["a fork head", (fx) => (fx.pull.head.repo.full_name = "mallory/notetweet"), /must originate from this repository/],
 		["a different base branch", (fx) => (fx.pull.base.ref = "develop"), /base must be the default branch/],
-		["a retitled PR", (fx) => (fx.pull.title = "release(version): Release 1.2.0"), /title\/version mismatch/],
 		["a smuggled source file", (fx) => fx.gh.pullFiles.get(PR).push("main.ts"), /must change exactly/],
 		["a missing provenance marker", (fx) => (fx.pull.body = "Notes."), /exactly one valid release provenance marker/],
 		["a second injected marker", (fx) => (fx.pull.body += `\n${releasePrMarker(PLUGIN, VERSION, sha("x"))}`), /exactly one valid release provenance marker/],
 		["a head off its recorded base", (fx) => (fx.gh.commits.get(fx.head).parents = [fx.previous]), /head does not descend directly from its recorded base/],
 		["a rewritten head message", (fx) => (fx.gh.commits.get(fx.head).message += " edited"), /head commit message is invalid/],
 		["a merge commit with two parents", (fx) => fx.gh.commits.get(fx.merge).parents.push(fx.head), /was not squash-merged directly onto its recorded base/],
-		["an edited merge subject", (fx) => (fx.gh.commits.get(fx.merge).message = "feat: sneak"), /merge commit message is invalid/],
 		["a merge that changed the tree", (fx) => (fx.gh.commits.get(fx.merge).tree = "other-tree"), /merge tree does not match its validated head tree/],
 		["a release commit off the default branch", (fx) => fx.gh.refs.set("heads/master", { type: "commit", sha: fx.base }), /Release commit [0-9a-f]{40} is not on current master\./],
 		["a missing previous tag", (fx) => fx.gh.refs.delete("tags/1.0.0"), /Previous release tag 1\.0\.0 does not exist/],

@@ -223,6 +223,35 @@ describe("workflow hygiene", () => {
 	});
 });
 
+describe("release commit classification", () => {
+	const classify = findStep(loadWorkflow(".github/workflows/release-prepare.yml").workflow, "Classify current commit");
+
+	it("follows the version change, not the commit message", (t) => {
+		const root = tempDir(t, "opw-classify-");
+		const output = path.join(root, "output");
+		const git = (...args) => {
+			const result = spawnSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.com", ...args], { cwd: root, encoding: "utf8" });
+			assert.equal(result.status, 0, result.stderr);
+		};
+		const classified = (message, pkg) => {
+			fs.writeFileSync(path.join(root, "package.json"), JSON.stringify(pkg));
+			git("add", "package.json");
+			git("commit", "--allow-empty", "-m", message);
+			fs.writeFileSync(output, "");
+			const result = runStep(classify, root, { GITHUB_OUTPUT: output });
+			assert.equal(result.status, 0, result.stderr);
+			return fs.readFileSync(output, "utf8").trim();
+		};
+		git("init", "--quiet");
+		git("commit", "--allow-empty", "-m", "root");
+		fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ version: "1.0.0" }));
+		git("add", "package.json");
+		git("commit", "-m", "chore: start");
+		assert.equal(classified("feat: ship it", { version: "1.1.0" }), "release-commit=true");
+		assert.equal(classified("release(version): Release notes page", { version: "1.1.0", private: true }), "release-commit=false");
+	});
+});
+
 describe("github-script shims", () => {
 	const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
 	const modules = ["release-forensics.mjs", "release-prepare.mjs", "release-publish.mjs"];

@@ -76,10 +76,10 @@ working directories and variables does not carry over between lines.
 **Release history check.** Before installing, Build + Lint compares
 `versions.json` and `manifest.json` with the newest stable release tag behind the
 commit, the same rule the release workflow applies to its base. A PR that edits
-or deletes a released `versions.json` entry, or lowers `minAppVersion` below the
-released floor, fails here instead of failing the next release. Raising
-`minAppVersion` without touching `versions.json` passes; the release PR records
-the new floor. The release PR itself may add exactly the entry for its
+or deletes a released `versions.json` entry fails here instead of failing the
+next release. Raising or lowering `minAppVersion` without touching
+`versions.json` passes; the release PR records the new value. The release PR
+itself may add exactly the entry for its
 `manifest.json` version. Repos without `versions.json` or without a release tag
 skip the check. The job checks out full history so it can find the tag.
 
@@ -222,7 +222,7 @@ says which bump the title alone would cut under the default release policy.
 
 | Input | Type | Default | Purpose |
 | --- | --- | --- | --- |
-| `types` | string | standard set (`feat`, `fix`, `perf`, `docs`, `style`, `refactor`, `test`, `build`, `ci`, `chore`, `revert`, `release`) | Newline- or comma-separated allowed commit types. |
+| `types` | string | `""` (any type) | Newline- or comma-separated allowed commit types. |
 
 **The caller must trigger on `pull_request_target`,** not `pull_request`: it runs
 the base branch's workflow definition, so a PR cannot edit away its own title
@@ -246,7 +246,7 @@ diff, then a publisher rebuilds, re-verifies, attests, and publishes the release
 
 ```
 push to default branch -> CI green
-   -> release-prepare  (App bot opens/refreshes ONE draft release PR)
+   -> release-prepare  (App bot opens ONE draft release PR, then refreshes it in place)
    -> maintainer reviews green checks, marks ready, squash-merges
    -> release-validate (full merged-PR forensics + recovery branch + dispatch)
    -> release          (resolve + build + tag + attest + publish + notify)
@@ -322,8 +322,8 @@ Everything after "maintainer clicks merge" is treated as adversarial until prove
 otherwise. The layered checks:
 
 - **Standing PR provenance** - PR author is the App bot, base is the default
-  branch, head repo is this repo, branch is `release/<semver>`, title is the exact
-  contract string. Blocks a human- or fork-authored PR impersonating a release.
+  branch, head repo is this repo, branch is `release/<semver>`. The title is free
+  text. Blocks a human- or fork-authored PR impersonating a release.
 - **Exact version-file diff** - the PR changes exactly the release-file set;
   `release-contract.mjs validate-files` re-derives that only version fields moved.
   Blocks smuggling source or lockfile changes into a "version bump".
@@ -332,12 +332,11 @@ otherwise. The layered checks:
   reparented release commit.
 - **Squash-parent + tree-sha** - the squash merge commit has one parent (the base)
   and its tree equals the validated head tree. Blocks a merge that altered content.
+  The squash message is free text and never affects the release's version or notes.
 - **Prior-tag ancestry and history** - the previous version tag exists, has valid
-  synchronized metadata, is an ancestor of the base, its recorded `versions.json`
-  history is byte-identical to the base, and the compatibility floor
-  (`minAppVersion`) has not decreased. Blocks version-history forgery, silent
-  history rewrites, a lowered floor slipped in between releases, and out-of-order
-  releases.
+  synchronized metadata, is an ancestor of the base, and its recorded
+  `versions.json` history is identical to the base. Blocks version-history
+  forgery, silent history rewrites, and out-of-order releases.
 - **Durable recovery branch** `release-run/<version>` - pins the exact release SHA
   so a failed or re-run release recovers to the same commit; deleted only after a
   verified publish.
@@ -351,17 +350,19 @@ otherwise. The layered checks:
   assets. Publish verifies the source ref and digest, signer workflow path and
   reusable workflow SHA, then downloads and re-hashes every remote asset.
 
-The version-file semantics themselves (synchronized versions, floor rules
-including the pending `minAppVersion` raise, append-only history) live only in
+The version-file semantics themselves (synchronized versions, the `minAppVersion`
+recorded per release, append-only history) live only in
 `scripts/release-contract.mjs`: validate downloads the version files at the
 base, release, and previous-tag commits and runs the pinned contract script
 (`validate-release`), the same model prepare and the release stage use, so the
 workflows cannot drift from the contract.
 
-Read-only API calls in the release modules are wrapped in a bounded retry (up
-to four attempts on a transient 5xx) so a momentary API outage cannot strand a
-release the maintainer already merged; only reads are retried, never ref,
-dispatch, or release writes.
+Read-only API calls in the release modules retry a transient 5xx, or a rate
+limit that carries `Retry-After`, until they succeed, so an API outage cannot
+strand a release the maintainer already merged. Pauses double from one second
+and are never shorter than `Retry-After`. Waits for a new tag or release to
+become visible back off the same way. Each pause is logged; cancel the job to
+stop waiting. Only reads are retried, never ref, dispatch, or release writes.
 
 The App token is used **only** in prepare, to author the release commit and PR as
 the bot the maintainer controls. Tags and the GitHub release are created by the

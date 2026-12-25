@@ -157,7 +157,9 @@ jobs:
               id: classify
               if: steps.current.outputs.value == 'true'
               run: |
-                  if [[ "$(git log -1 --format=%s)" =~ ^release\(version\):\ Release\  ]]; then
+                  # Only a release commit moves the version; its message may be edited.
+                  PARENT_PACKAGE="$(git show HEAD^:package.json)"
+                  if [ "$(jq -r .version <<< "$PARENT_PACKAGE")" != "$(jq -r .version package.json)" ]; then
                       echo "release-commit=true" >> "$GITHUB_OUTPUT"
                   else
                       echo "release-commit=false" >> "$GITHUB_OUTPUT"

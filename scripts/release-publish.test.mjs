@@ -75,17 +75,20 @@ describe("registerReleaseTag", () => {
 		assert.deepEqual(fx.gh.writes(), ["git.createRef"]);
 	});
 
-	it("waits out read-after-write lag, then fails if the tag never appears", async () => {
+	it("waits out read-after-write lag however long it takes", async () => {
 		const fx = released();
-		fx.gh.failNext("git.getRef", 404, 404, 404);
+		fx.gh.failNext("git.getRef", ...Array(15).fill(404));
 		await register(fx);
-		assert.deepEqual(sleeps, [2000, 2000]);
+		assert.deepEqual(sleeps, Array.from({ length: 14 }, (_, index) => 1000 * 2 ** index));
+	});
 
-		sleeps.length = 0;
-		const lost = released();
-		lost.gh.failNext("git.getRef", ...Array(12).fill(404));
-		await assert.rejects(register(lost), /Tag 1\.1\.0 points to null, expected/);
-		assert.deepEqual(sleeps, Array(10).fill(2000), "polls for 20 seconds");
+	it("fails at once when GitHub refuses to create the tag", async () => {
+		const fx = released();
+		fx.gh.rest.git.createRef = async () => {
+			throw httpError(422, "Repository rule violations found");
+		};
+		await assert.rejects(register(fx), /Repository rule violations found/);
+		assert.deepEqual(sleeps, []);
 	});
 
 	it("rejects a tag on another commit and a higher stable tag", async () => {
@@ -112,7 +115,7 @@ describe("registerReleaseTag", () => {
 		const raced = released();
 		raced.gh.rest.git.createRef = async () => {
 			raced.gh.refs.set(`tags/${VERSION}`, { type: "commit", sha: sha("racer") });
-			throw httpError(422);
+			throw httpError(422, "Reference already exists - https://docs.github.com/rest/git/refs#create-a-reference");
 		};
 		await assert.rejects(register(raced), /points to [0-9a-f]{40}, expected/);
 	});
@@ -138,6 +141,32 @@ describe("publishRelease", () => {
 		assert.deepEqual(uploads.sort(), [["main.js", "text/javascript"], ["manifest.json", "application/json"], ["styles.css", "text/css"]]);
 		// Each remote asset is downloaded and re-hashed before and after publication.
 		assert.equal(fx.gh.callNames().filter((name) => name.startsWith("request GET")).length, ASSETS.length * 2);
+	});
+
+	/** Makes getRelease show the draft for `reads` more reads after publication. */
+	function lagPublication(fx, reads, onLag = () => {}) {
+		const getRelease = fx.gh.rest.repos.getRelease;
+		fx.gh.rest.repos.getRelease = async (params) => {
+			const { data } = await getRelease(params);
+			if (reads === 0) return { data };
+			reads -= 1;
+			onLag();
+			return { data: { ...data, draft: true } };
+		};
+	}
+
+	it("waits past 30 reads for the release to show as public", async () => {
+		const fx = tagged();
+		lagPublication(fx, 35);
+		assert.deepEqual(await publish(fx), { published: true });
+		assert.equal(sleeps.length, 35);
+	});
+
+	it("stops waiting for a release whose tag moved", async () => {
+		const fx = tagged();
+		lagPublication(fx, Infinity, () => fx.gh.refs.set(`tags/${VERSION}`, { type: "commit", sha: sha("moved") }));
+		await assert.rejects(publish(fx), /Release tag 1\.1\.0 changed while waiting for the release\./);
+		assert.equal(sleeps.length, 1);
 	});
 
 	it("verifies an already published release byte-for-byte without changing it", async () => {

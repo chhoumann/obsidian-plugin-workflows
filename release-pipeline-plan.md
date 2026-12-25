@@ -33,7 +33,8 @@ There is no auto-release and no manual dispatch on the happy path.
     -> uses reusable release-prepare.yml
        job plan    : plan version + notes from conventional commits
        job open-pr : mint APP token, build version-file-only commit,
-                     open/refresh ONE draft release PR authored by the app bot,
+                     open ONE draft release PR authored by the app bot, or
+                     refresh it in place (a ready PR stays ready),
                      close any old-version release PR the new plan supersedes
         |
         | maintainer reviews green checks, marks ready, merges (squash)
@@ -99,7 +100,7 @@ commands, and re-verifies the digest before using it again.
 The `github-script` steps are thin shims over `scripts/release-forensics.mjs`
 (merged-PR forensics for validate and resolve), `scripts/release-prepare.mjs`,
 `scripts/release-publish.mjs` and the shared `scripts/release-github.mjs`. Release
-identity (branch names, titles, markers) and the release payload check live in
+identity (branch names, markers) and the release payload check live in
 `scripts/release-contract.mjs`.
 
 ## Parameterization (the variable surface)
@@ -154,9 +155,8 @@ that everything after "maintainer clicks merge" is adversarial until proven
 otherwise. Layered checks:
 
 - **Standing PR provenance** (validate + resolve): PR author is the app bot, base
-  is the default branch, head repo is this repo, branch is `release/<semver>`,
-  title is the exact contract string. Defends against a human- or fork-authored PR
-  impersonating a release.
+  is the default branch, head repo is this repo, branch is `release/<semver>`.
+  Defends against a human- or fork-authored PR impersonating a release.
 - **Exact version-file diff** (validate + build): the PR changes *exactly* the
   release-file set and nothing else; `release-contract.mjs validate-files`
   re-derives that only the version fields moved. Defends against smuggling source

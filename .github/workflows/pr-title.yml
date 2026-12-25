@@ -20,22 +20,10 @@ on:
             types:
                 description: |
                     Newline-separated Conventional Commit types to allow.
-                    Defaults to the standard set used across the plugin repos.
+                    Empty allows any type.
                 type: string
                 required: false
-                default: |
-                    feat
-                    fix
-                    perf
-                    docs
-                    style
-                    refactor
-                    test
-                    build
-                    ci
-                    chore
-                    revert
-                    release
+                default: ""
 
 permissions:
     pull-requests: read
@@ -85,7 +73,7 @@ jobs:
               run: |
                   # A rerun replays the original event payload, so read the live title.
                   PR_TITLE="$(gh api "repos/$REPOSITORY/pulls/$PR_NUMBER" --jq .title)"
-                  # The error names the grammar and allowed types, never the title.
+                  # The error names the grammar and any allowed types, never the title.
                   if ! RESULT="$(node "$RUNNER_TEMP/release-toolkit/scripts/release-plan.mjs" check-title --title "$PR_TITLE" --types "$TYPES" 2> "$RUNNER_TEMP/title-error.txt")"; then
                       echo "::error title=Invalid PR title::$(cat "$RUNNER_TEMP/title-error.txt")"
                       exit 1

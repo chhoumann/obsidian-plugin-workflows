@@ -268,14 +268,29 @@ describe("openReleasePr", () => {
 		);
 	});
 
-	it("truncates oversized notes below the GitHub body limit, keeping the marker", async () => {
+	async function bodyFor(notes) {
 		const state = createState({ branches: { [DEFAULT_BRANCH]: MASTER_SHA } });
-		const longNotes = `## 0.7.0\n\n${"* a fix line padded out to keep each entry realistic\n".repeat(1500)}`;
+		await runOpenPrScript(state, { version: "0.7.0", notes });
+		return state.pulls[0].body;
+	}
 
-		await runOpenPrScript(state, { version: "0.7.0", notes: longNotes });
+	it("fills the PR body to exactly GitHub's 65,536 characters before truncating", async () => {
+		const overhead = (await bodyFor("x")).length - 1;
+		const notes = "* a\n".repeat(20000).slice(0, 65536 - overhead - 1);
+		const full = await bodyFor(`${notes}x`);
+		assert.equal(full.length, 65536);
+		assert.ok(full.includes(`${notes}x`), "notes that fit must not be cut");
 
-		const body = state.pulls[0].body;
+		const cut = await bodyFor(`${notes}xy`);
+		assert.ok(cut.includes("_Notes truncated;"));
+		assert.ok(cut.length <= 65536 && cut.length > 65536 - "* a\n".length, `cut body has ${cut.length} characters`);
+	});
+
+	it("truncates oversized notes at a line end, keeping the marker", async () => {
+		const line = "* a fix line padded out to keep each entry realistic";
+		const body = await bodyFor(`## 0.7.0\n\n${`${line}\n`.repeat(1500)}`);
 		assert.ok(body.length <= 65536, `body length ${body.length} exceeds the GitHub limit`);
+		assert.ok(body.includes(`${line}\n\n_Notes truncated;`), "the last entry kept must be whole");
 		assert.ok(body.includes("_Notes truncated;"), "truncated bodies must say so");
 		assert.ok(
 			body.endsWith(`<!-- ${PLUGIN}-release-pr schema=1 version=0.7.0 base=${MASTER_SHA} -->`),
@@ -312,6 +327,24 @@ describe("openReleasePr", () => {
 		assert.ok(!state.log.some(([action]) => action === "pulls.create"));
 		assert.deepEqual(state.comments, []);
 	});
+
+	for (const draft of [true, false]) {
+		it(`keeps a ${draft ? "draft" : "ready"} PR and its edited title as they are on refresh`, async () => {
+			const headSha = "f".repeat(40);
+			const state = createState({
+				branches: { [DEFAULT_BRANCH]: MASTER_SHA, "release/0.7.0": headSha },
+				pulls: [botPull(50, "0.7.0", headSha, STALE_BASE_SHA, { draft, title: "Ship threads" })],
+				commitDetails: { [headSha]: generatedCommit("0.7.0", STALE_BASE_SHA) },
+			});
+
+			await runOpenPrScript(state, { version: "0.7.0" });
+
+			assert.deepEqual(state.log, [["updateRef", "release/0.7.0"], ["pulls.update", 50]]);
+			assert.equal(state.pulls[0].draft, draft);
+			assert.equal(state.pulls[0].title, "Ship threads");
+			assert.ok(state.pulls[0].body.includes(`base=${MASTER_SHA} -->`), "the body must record the new base");
+		});
+	}
 
 	it("closes the old-version release PR the new plan supersedes", async () => {
 		const state = createState({

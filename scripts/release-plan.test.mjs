@@ -172,6 +172,36 @@ describe("release plan", () => {
 		});
 	});
 
+	it("ignores an edited squash message on the release commit it recomputes", async () => {
+		const root = await releaseRepository("npm");
+		commit(root, "fix: correct playback");
+		const planned = await calculateReleasePlan({ cwd: root });
+		await writeSynchronizedVersion(root, "npm", "2.17.4");
+		git(root, ["add", ...versionFiles("npm")]);
+		commit(root, "feat!: ship the playback fix\n\nBREAKING CHANGE: none really");
+		const merged = await calculateReleasePlan({ cwd: root, expectedVersion: "2.17.4" });
+		assertMatchObject(merged, { nextVersion: "2.17.4", notes: planned.notes, releaseType: "patch" });
+	});
+
+	it("streams commit messages and tag lists larger than any fixed buffer", async () => {
+		const root = await releaseRepository("npm");
+		// Multi-byte text also crosses stdout chunk boundaries.
+		const body = "détails ⚠ about the change\n".repeat(80000);
+		assert.ok(Buffer.byteLength(body) > 2 * 1024 * 1024);
+		for (const subject of ["fix: first", "feat: second", "fix: third"]) {
+			execFileSync("git", ["commit", "--allow-empty", "-F", "-"], { cwd: root, input: `${subject}\n\n${body}` });
+		}
+		const release = git(root, ["rev-parse", "2.17.3"]);
+		execFileSync("git", ["update-ref", "--stdin"], {
+			cwd: root,
+			input: Array.from({ length: 10000 }, (_, index) => `create refs/tags/${"x".repeat(110)}-${index} ${release}\n`).join(""),
+		});
+		const plan = await calculateReleasePlan({ cwd: root });
+		assertMatchObject(plan, { nextVersion: "2.18.0", previousVersion: "2.17.3" });
+		const subjects = [...plan.notes.matchAll(/^\* (\w+) /gm)].map(([, subject]) => subject);
+		assert.deepEqual(subjects.sort(), ["first", "second", "third"]);
+	});
+
 	it("rejects an expected recovery tag that does not target HEAD", async () => {
 		const root = await releaseRepository("npm");
 		git(root, ["checkout", "--quiet", "-b", "stray-release"]);
@@ -435,6 +465,8 @@ describe("check-title", () => {
 		["chore: modernize tooling", "chore", false, false],
 		["docs: clarify installation", "docs", false, false],
 		["revert: undo the cache", "revert", false, false],
+		["deps: bump Vite", "deps", false, false],
+		["security(api)!: rotate tokens", "security", true, "major"],
 	];
 	for (const [title, type, breaking, release] of valid) {
 		it(`accepts "${title}" and plans it as ${release || "no release"}`, async () => {
@@ -455,10 +487,9 @@ describe("check-title", () => {
 	const invalid = [
 		["feat:add chapter navigation", "missing space"],
 		["feat!:add chapter navigation", "missing space after bang"],
-		["Feat: add chapter navigation", "capitalized type"],
 		["feat : add chapter navigation", "space before colon"],
 		["feat(ui: add chapter navigation", "unclosed scope"],
-		["feature: add chapter navigation", "type outside the allowed list"],
+		[": add chapter navigation", "empty type"],
 		["feat: ", "empty subject"],
 		["add chapter navigation", "no type"],
 		["BREAKING CHANGE: replace the API", "footer as a title"],
@@ -470,7 +501,7 @@ describe("check-title", () => {
 			const checked = cli(["check-title", "--title", title]);
 			assert.equal(checked.status, 1);
 			assert.equal(checked.stdout, "");
-			assert.match(checked.stderr, /^PR title is not a Conventional Commit header \(<type>\[\(scope\)\]\[!\]: <subject>\)\. Allowed types: feat, fix,/);
+			assert.match(checked.stderr, /^PR title is not a Conventional Commit header \(<type>\[\(scope\)\]\[!\]: <subject>\)\.\n$/);
 			assert.ok(!checked.stderr.includes(title || "\0"), "the error must not echo the title");
 			if (!title || title.includes("\n")) return;
 			const root = await releaseRepository("npm");
@@ -492,6 +523,8 @@ describe("check-title", () => {
 		assert.equal(JSON.parse(types.stdout).release, false);
 		const rejected = cli(["check-title", "--title", "docs: typo", "--types", "feat,fix"]);
 		assert.match(rejected.stderr, /Allowed types: feat, fix\./);
+		// The workflow passes its empty default through.
+		assert.equal(cli(["check-title", "--title", "deps: bump", "--types", ""]).status, 0);
 		assert.deepEqual(
 			checkTitle("ci: pin actions", { releaseRules: [{ type: "ci", release: "patch" }] }).release,
 			"patch",

@@ -11,7 +11,7 @@ import {
 	resolveReleaseConfig,
 	verifyReleasePayload,
 } from "./release-contract.mjs";
-import { clock, getRef, resolveTagCommit, retryRead } from "./release-github.mjs";
+import { getRef, resolveTagCommit, retryRead, waitFor } from "./release-github.mjs";
 
 /**
  * @typedef {import("./release-github.mjs").GitHub} GitHub
@@ -46,17 +46,18 @@ export async function registerReleaseTag({ github, repo, core, releaseSha, versi
 		try {
 			await github.rest.git.createRef({ ...repo, ref: `refs/tags/${version}`, sha: releaseSha });
 		} catch (error) {
-			// 422: a concurrent run created it first. The verify below decides.
-			if (/** @type {{ status?: number }} */ (error)?.status !== 422) throw error;
+			// A concurrent run created it first. The verify below decides. Any
+			// other 422, such as a ruleset violation, means no tag will appear.
+			const { status, message } = /** @type {{ status?: number; message?: string }} */ (error);
+			if (status !== 422 || !message?.includes("Reference already exists")) throw error;
 		}
 		// The read-after-write can lag replication (seen on 2 of the first 3
-		// production releases), so poll for up to 20 seconds before declaring
-		// the tag wrong.
-		tagSha = await resolveTagCommit(github, repo, version);
-		for (let attempt = 0; !tagSha && attempt < 10; attempt += 1) {
-			await clock.sleep(2000);
-			tagSha = await resolveTagCommit(github, repo, version);
-		}
+		// production releases).
+		tagSha = await waitFor(
+			`tag ${version} to appear`,
+			() => resolveTagCommit(github, repo, version),
+			(sha) => sha !== null,
+		);
 	}
 	if (tagSha !== releaseSha) throw new Error(`Tag ${version} points to ${tagSha}, expected ${releaseSha}.`);
 	await assertNoHigherStableTag(github, repo, version);
@@ -131,16 +132,19 @@ export async function publishRelease({ github, repo, core, root, identity, manif
 		}
 	}
 
-	// Publication is eventually consistent; 30 one-second polls cover the
-	// convergence GitHub shows in practice.
-	/** @param {number} releaseId @param {boolean} draft @param {string} failure */
-	async function waitForRelease(releaseId, draft, failure) {
-		for (let attempt = 0; attempt < 30; attempt += 1) {
-			const { data } = await retryRead(() => github.rest.repos.getRelease({ ...repo, release_id: releaseId }));
-			if (data.draft === draft && data.tag_name === version) return data;
-			if (attempt < 29) await clock.sleep(1000);
-		}
-		throw new Error(failure);
+	// Publication is eventually consistent. A release whose tag moved or
+	// vanished never converges, so every read checks the tag first.
+	/** @param {number} releaseId @param {boolean} draft */
+	function waitForRelease(releaseId, draft) {
+		return waitFor(
+			`release ${version} to become ${draft ? "a draft on its tag" : "public"}`,
+			async () => {
+				await assertTag(`Release tag ${version} changed while waiting for the release.`);
+				const { data } = await retryRead(() => github.rest.repos.getRelease({ ...repo, release_id: releaseId }));
+				return data;
+			},
+			(data) => data.draft === draft && data.tag_name === version,
+		);
 	}
 
 	async function removeRecoveryBranch() {
@@ -179,7 +183,7 @@ export async function publishRelease({ github, repo, core, root, identity, manif
 		release = recoverableDrafts[0];
 		await verifyRemoteAssets(release.id);
 		await github.rest.repos.updateRelease({ ...repo, release_id: release.id, ...releaseFields, draft: true });
-		release = await waitForRelease(release.id, true, `GitHub did not restore draft release ${version} to its tag.`);
+		release = await waitForRelease(release.id, true);
 		core.notice(`Restored exact orphaned draft release ${version} to its durable tag.`);
 	}
 	if (!release) {
@@ -221,7 +225,7 @@ export async function publishRelease({ github, repo, core, root, identity, manif
 	await github.rest.repos.updateRelease({
 		...repo, release_id: release.id, ...releaseFields, draft: false, make_latest: "true",
 	});
-	release = await waitForRelease(release.id, false, `GitHub did not converge release ${version} to published state.`);
+	release = await waitForRelease(release.id, false);
 	await assertTag(`Release tag ${version} changed during publication.`);
 	await verifyRemoteAssets(release.id);
 
