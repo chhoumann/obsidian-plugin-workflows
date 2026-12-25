@@ -173,8 +173,9 @@ function report(result, base, sources, css) {
 	return { text: lines.join("\n"), errors, warnings };
 }
 
-async function main() {
+export async function runReview(args, base = process.cwd()) {
 	const { values } = parseArgs({
+		args,
 		options: {
 			root: { type: "string", default: "." },
 			source: { type: "string", multiple: true },
@@ -182,26 +183,33 @@ async function main() {
 			json: { type: "string" },
 		},
 	});
-	const base = process.cwd();
-	const root = path.resolve(values.root);
+	const cwd = process.cwd();
+	const root = path.resolve(base, values.root);
 	const sources = values.source?.length ? values.source : ["src/**/*.{ts,tsx}"];
 	const css = values.css?.length ? values.css : ["styles.css"];
 	// The pinned caniuse data is the point of the pin; its age notice is noise.
 	process.env.BROWSERSLIST_IGNORE_OLD_DATA = "1";
-	const result = await review({ root, sources, css });
+	let result;
+	try {
+		result = await review({ root, sources, css });
+	} finally {
+		process.chdir(cwd);
+	}
 	const { text, errors, warnings } = report(result, base, sources, css);
-	console.log(text);
 	if (values.json) {
 		const findings = result.findings.map((finding) => ({ ...finding, file: path.relative(base, finding.file) }));
 		fs.writeFileSync(path.resolve(base, values.json), `${JSON.stringify({ errors, warnings, files: result.files, findings }, null, "\t")}\n`);
 	}
-	return errors > 0 ? 1 : 0;
+	return { status: errors > 0 ? 1 : 0, stdout: text };
 }
 
-main().then(
-	(code) => process.exit(code),
-	(error) => {
+if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
+	try {
+		const { status, stdout } = await runReview(process.argv.slice(2));
+		console.log(stdout);
+		process.exit(status);
+	} catch (error) {
 		console.error(error instanceof SetupError ? `Obsidian review could not run: ${error.message}` : error);
 		process.exit(2);
-	},
-);
+	}
+}

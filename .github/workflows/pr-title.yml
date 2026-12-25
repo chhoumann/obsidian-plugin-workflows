@@ -70,7 +70,6 @@ jobs:
               with:
                   # The newest Node the toolkit's self-test covers by default.
                   node-version: "24"
-                  check-latest: true
                   package-manager-cache: false
             - name: Install release toolkit
               run: |

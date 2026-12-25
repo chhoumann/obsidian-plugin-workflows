@@ -89,7 +89,7 @@ describe("build payload", () => {
 	it("rejects an attestation from a different revision of the same workflow", (t) => {
 		const root = checkout(t);
 		// Stand in for gh's signer check. Without the flag gh permits either revision.
-		fs.writeFileSync(path.join(root, "gh"), `#!/bin/bash
+		fs.writeFileSync(path.join(root, "gh"), `#!/usr/bin/env bash
 while (( $# )); do
     if [[ $1 == --signer-digest && $2 != "$ATTESTED_SHA" ]]; then exit 1; fi
     shift

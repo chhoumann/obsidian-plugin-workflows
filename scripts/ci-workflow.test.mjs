@@ -123,3 +123,19 @@ it("skips repos with no release tag or no versions.json", (t) => {
 	assert.equal(skipped.status, 0, skipped.stderr);
 	assert.match(skipped.stdout, /No versions\.json/);
 });
+
+it("rejects a cached Obsidian tarball with the wrong digest before extraction", (t) => {
+	const { workflow } = loadWorkflow(".github/workflows/obsidian-e2e.yml");
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "opw-e2e-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	fs.writeFileSync(path.join(root, "marker"), "unverified");
+	execFileSync("tar", ["-czf", "obsidian.tar.gz", "marker"], { cwd: root });
+	fs.unlinkSync(path.join(root, "marker"));
+
+	const result = runStep(findStep(workflow, "Install Obsidian"), root, {
+		RUNNER_TEMP: root, CACHE_HIT: "true", OBSIDIAN_VERSION: "1.2.3", OBSIDIAN_SHA256: "0".repeat(64),
+	});
+	assert.notEqual(result.status, 0);
+	assert.match(result.stdout, /obsidian\.tar\.gz: FAILED/);
+	assert.equal(fs.existsSync(path.join(root, "marker")), false);
+});

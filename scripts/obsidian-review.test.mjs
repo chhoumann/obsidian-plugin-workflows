@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { runReview } from "../review-toolkit/review.mjs";
 import { findStep, loadWorkflow, runStep, toolkitRoot } from "./test-support/workflows.mjs";
 
 // Runs the review CLI on small plugins built from the committed fixture. Each
@@ -45,7 +46,15 @@ function manifest(overrides) {
 	return { ...JSON.parse(fs.readFileSync(path.join(fixture, "manifest.json"), "utf8")), ...overrides };
 }
 
-function review(root, ...args) {
+// Reuse the TypeScript and ESLint imports across sequential fixtures. The
+// isolation tests below still exercise the CLI in a fresh process.
+async function review(root, ...args) {
+	const report = path.join(root, "report.json");
+	const result = await runReview(["--root", root, "--json", report, ...args], root);
+	return { ...result, report: JSON.parse(fs.readFileSync(report, "utf8")) };
+}
+
+function reviewCli(root, ...args) {
 	const report = path.join(root, "..", `${path.basename(root)}.json`);
 	const result = spawnSync(process.execPath, [path.join(toolkit, "review.mjs"), "--root", root, "--json", report, ...args], {
 		cwd: root, encoding: "utf8", env: { ...process.env, GITHUB_ACTIONS: "" },
@@ -67,7 +76,7 @@ function found(report, severity) {
 describe("type-aware rules", () => {
 	// QuickAdd 2.35.1: eleven setCssStyles calls with unquoted keys and fixed
 	// values, which eslint-plugin-obsidianmd 0.4.1 did not inspect.
-	it("reports fixed values passed to setCssStyles (QuickAdd 2.35.1)", (t) => {
+	it("reports fixed values passed to setCssStyles (QuickAdd 2.35.1)", async (t) => {
 		const root = plugin(t, {
 			"src/main.ts": `import { Modal, Plugin, TextComponent } from "obsidian";
 
@@ -88,8 +97,8 @@ export default class ReviewFixture extends Plugin {
 }
 `,
 		});
-		const { status, report, stderr } = review(root);
-		assert.equal(status, 1, stderr);
+		const { status, report, stdout } = await review(root);
+		assert.equal(status, 1, stdout);
 		assert.deepEqual(found(report, "error"), [
 			"src/main.ts:12 obsidianmd/no-static-styles-assignment",
 			"src/main.ts:6 obsidianmd/no-static-styles-assignment",
@@ -99,7 +108,7 @@ export default class ReviewFixture extends Plugin {
 
 	// MetaEdit 1.12.1: subscribed to the 1.16.0 property-menu event with a
 	// 1.13.4 floor. The older rule collapsed Workspace.on overloads to 0.10.2.
-	it("reports a property-menu subscription below 1.16.0 (MetaEdit 1.12.1)", (t) => {
+	it("reports a property-menu subscription below 1.16.0 (MetaEdit 1.12.1)", async (t) => {
 		const source = (guarded) => `import { Plugin, requireApiVersion } from "obsidian";
 
 export default class ReviewFixture extends Plugin {
@@ -109,22 +118,22 @@ export default class ReviewFixture extends Plugin {
 	}
 }
 `;
-		const unguarded = review(plugin(t, { "src/main.ts": source(false) }));
-		assert.equal(unguarded.status, 1, unguarded.stderr);
+		const unguarded = await review(plugin(t, { "src/main.ts": source(false) }));
+		assert.equal(unguarded.status, 1, unguarded.stdout);
 		assert.deepEqual(found(unguarded.report, "error"), ["src/main.ts:5 obsidianmd/no-unsupported-api"]);
 		assert.match(unguarded.report.findings[0].message, /'Workspace\.on' requires Obsidian v1\.16\.0, but minAppVersion is 1\.13\.4/);
 
-		const guarded = review(plugin(t, { "src/main.ts": source(true) }));
+		const guarded = await review(plugin(t, { "src/main.ts": source(true) }));
 		assert.equal(guarded.status, 0, guarded.stdout);
 		assert.deepEqual(guarded.report.findings, []);
 
-		const raised = review(plugin(t, { "src/main.ts": source(false), "manifest.json": manifest({ minAppVersion: "1.16.0" }) }));
+		const raised = await review(plugin(t, { "src/main.ts": source(false), "manifest.json": manifest({ minAppVersion: "1.16.0" }) }));
 		assert.equal(raised.status, 0, raised.stdout);
 	});
 
 	// PodNotes 2.29.2: an inline new Component() passed to MarkdownRenderer.render
 	// has no owner to unload it.
-	it("reports an unowned Component passed to MarkdownRenderer.render (PodNotes 2.29.2)", (t) => {
+	it("reports an unowned Component passed to MarkdownRenderer.render (PodNotes 2.29.2)", async (t) => {
 		const root = plugin(t, {
 			"src/main.ts": `import { Component, MarkdownRenderer, Plugin } from "obsidian";
 
@@ -143,12 +152,12 @@ export default class ReviewFixture extends Plugin {
 }
 `,
 		});
-		const { status, report, stderr } = review(root);
-		assert.equal(status, 1, stderr);
+		const { status, report, stdout } = await review(root);
+		assert.equal(status, 1, stdout);
 		assert.deepEqual(found(report, "error"), ["src/main.ts:7 obsidianmd/no-plugin-as-component"]);
 	});
 
-	it("keeps the promise and DOM helper rules advisory", (t) => {
+	it("keeps the promise and DOM helper rules advisory", async (t) => {
 		const root = plugin(t, {
 			"src/main.ts": `import { Plugin } from "obsidian";
 
@@ -162,26 +171,26 @@ export default class ReviewFixture extends Plugin {
 }
 `,
 		});
-		const { status, report, stdout } = review(root);
+		const { status, report, stdout } = await review(root);
 		assert.equal(status, 0, stdout);
 		assert.deepEqual(found(report, "warning"), ["src/main.ts:5 obsidianmd/prefer-create-el"]);
 		assert.equal(report.errors, 0);
 	});
 
-	it("skips test files and sources outside the globs", (t) => {
+	it("skips test files and sources outside the globs", async (t) => {
 		const bad = 'import { Component, MarkdownRenderer } from "obsidian";\nvoid MarkdownRenderer.render(null!, "", document.body, "", new Component());\n';
 		const root = plugin(t, { "src/main.test.ts": bad, "src/__tests__/a.ts": bad, "scripts/tool.ts": bad });
-		const { status, report, stdout } = review(root);
+		const { status, report, stdout } = await review(root);
 		assert.equal(status, 0, stdout);
 		assert.equal(report.files.eslint, 1);
 	});
 
-	it("fails on a source file the TypeScript project does not include", (t) => {
+	it("fails on a source file the TypeScript project does not include", async (t) => {
 		const root = plugin(t, {
 			"tsconfig.json": { compilerOptions: { strict: true, skipLibCheck: true }, files: ["src/main.ts"] },
 			"src/orphan.ts": "export const orphan = 1;\n",
 		});
-		const { status, report, stdout } = review(root);
+		const { status, report, stdout } = await review(root);
 		assert.equal(status, 1, stdout);
 		assert.deepEqual(found(report, "error"), ["src/orphan.ts parse-error"]);
 		assert.match(stdout, /src\/orphan\.ts {2}error {2}parse-error {2}Could not analyze this file: .*project service/);
@@ -191,16 +200,16 @@ export default class ReviewFixture extends Plugin {
 describe("plugin metadata", () => {
 	// Auralite 1.7.1: the directory rejected a blank description and the missing
 	// root license.
-	it("reports a blank description and a missing LICENSE (Auralite 1.7.1)", (t) => {
+	it("reports a blank description and a missing LICENSE (Auralite 1.7.1)", async (t) => {
 		const root = plugin(t, { "manifest.json": manifest({ description: "" }), LICENSE: null });
-		const { status, report, stdout } = review(root);
+		const { status, report, stdout } = await review(root);
 		assert.equal(status, 1, stdout);
 		assert.deepEqual(found(report, "error"), ["LICENSE license-missing", "manifest.json manifest-missing-required-field"]);
 		assert.match(stdout, /manifest\.json {2}error {2}manifest-missing-required-field {2}Plugin manifest is missing required field: description\./);
 		assert.match(stdout, /LICENSE {2}error {2}license-missing {2}No LICENSE file found in the repository root\./);
 	});
 
-	it("points manifest findings at the field's line and keeps style advice advisory", (t) => {
+	it("points manifest findings at the field's line and keeps style advice advisory", async (t) => {
 		const root = plugin(t, {
 			"manifest.json": manifest({
 				name: "Fixture Plugin",
@@ -209,7 +218,7 @@ describe("plugin metadata", () => {
 				helpUrl: "https://example.com/docs",
 			}),
 		});
-		const { status, report } = review(root);
+		const { status, report } = await review(root);
 		assert.equal(status, 1);
 		assert.deepEqual(found(report, "error"), ["manifest.json:3 manifest-disallowed-name", "manifest.json:9 manifest-url-non-https"]);
 		assert.deepEqual(found(report, "warning"), [
@@ -220,41 +229,41 @@ describe("plugin metadata", () => {
 		]);
 	});
 
-	it("warns, not fails, on a plugin ID the directory may already list", (t) => {
+	it("warns, not fails, on a plugin ID the directory may already list", async (t) => {
 		const root = plugin(t, { "manifest.json": manifest({ id: "obsidian-fixture" }) });
-		const { status, report } = review(root);
+		const { status, report } = await review(root);
 		assert.equal(status, 0);
 		assert.deepEqual(found(report, "warning"), ["manifest.json:2 manifest-id-banned-word"]);
 	});
 
-	it("rejects a manifest that is not the plugin schema and malformed versions.json", (t) => {
-		const schema = review(plugin(t, { "manifest.json": manifest({ version: 1 }) }));
+	it("rejects a manifest that is not the plugin schema and malformed versions.json", async (t) => {
+		const schema = await review(plugin(t, { "manifest.json": manifest({ version: 1 }) }));
 		assert.deepEqual(found(schema.report, "error"), ["manifest.json manifest-schema-invalid"]);
-		const versions = review(plugin(t, { "versions.json": "[]\n" }));
+		const versions = await review(plugin(t, { "versions.json": "[]\n" }));
 		assert.deepEqual(found(versions.report, "error"), ["versions.json versions-invalid-format"]);
 	});
 });
 
 describe("Stylelint profile", () => {
 	// MetaEdit 1.12.1: the directory warned about :has() in styles.css.
-	it("warns about :has() in shipped CSS (MetaEdit 1.12.1)", (t) => {
+	it("warns about :has() in shipped CSS (MetaEdit 1.12.1)", async (t) => {
 		const root = plugin(t, { "styles.css": ".suggestion-item:has(.metaedit-suggester-action-button) {\n\tdisplay: flex;\n}\n" });
-		const { status, report, stdout } = review(root);
+		const { status, report, stdout } = await review(root);
 		assert.equal(status, 0, stdout);
 		assert.deepEqual(found(report, "warning"), ["styles.css:1 selector-pseudo-class-disallowed-list"]);
 		assert.equal(report.files.stylelint, 1);
 	});
 
-	it("fails on external URLs and checks only the CSS files it is given", (t) => {
+	it("fails on external URLs and checks only the CSS files it is given", async (t) => {
 		const root = plugin(t, {
 			"styles.css": ".a { color: red; }\n",
 			"src/styles.css": '.b { background: url("https://example.com/a.png"); }\n',
 		});
-		const shipped = review(root);
+		const shipped = await review(root);
 		assert.equal(shipped.status, 0);
 		assert.deepEqual(found(shipped.report, "warning"), ["styles.css:1 color-named"]);
 
-		const source = review(root, "--css", "src/styles.css", "--css", "missing.css");
+		const source = await review(root, "--css", "src/styles.css", "--css", "missing.css");
 		assert.equal(source.status, 1);
 		assert.deepEqual(found(source.report, "error"), [
 			"src/styles.css:1 function-url-scheme-allowed-list",
@@ -281,7 +290,7 @@ export default class ReviewFixture extends Plugin {
 		});
 		const listing = () => execFileSync("find", ["node_modules", "-printf", "%p %s %T@\n"], { cwd: root, encoding: "utf8" });
 		const before = listing();
-		const { status, report, stderr } = review(root);
+		const { status, report, stderr } = reviewCli(root);
 		assert.equal(status, 1, stderr);
 		assert.deepEqual(found(report, "error"), ["src/main.ts:5 obsidianmd/no-unsupported-api"]);
 		// eslint-plugin-obsidianmd 0.6.0 writes node_modules/.cache/eslint-plugin-obsidianmd/since-map.json
@@ -294,11 +303,11 @@ export default class ReviewFixture extends Plugin {
 	it("refuses to run without the obsidian typings or matching sources", (t) => {
 		const root = plugin(t);
 		fs.rmSync(path.join(root, "node_modules"), { recursive: true });
-		const untyped = review(root);
+		const untyped = reviewCli(root);
 		assert.equal(untyped.status, 2);
 		assert.match(untyped.stderr, /Could not resolve obsidian\/obsidian\.d\.ts .* Install the plugin's dependencies/);
 
-		const empty = review(plugin(t), "--source", "lib/**/*.ts");
+		const empty = reviewCli(plugin(t), "--source", "lib/**/*.ts");
 		assert.equal(empty.status, 2);
 		assert.match(empty.stderr, /No TypeScript files match lib\/\*\*\/\*\.ts/);
 	});
