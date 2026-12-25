@@ -1,7 +1,6 @@
 // Stylelint profile of the Obsidian community directory review, from
 // obsidianmd/obsidian-workflows v1.2.3 (8167caed39664214d82c86fdfa32e06d8d55f61d,
-// src/lint.ts; MIT License, Copyright GitHub). The review lints the CSS files it
-// is given, so the action's ignore globs for repository-wide discovery are left out.
+// src/lint.ts; MIT License, Copyright GitHub). The ignore globs are in sources.mjs.
 
 import noUnsupportedBrowserFeatures from "stylelint-no-unsupported-browser-features";
 

@@ -126,19 +126,25 @@ Example caller: the `e2e` job in
 
 ### `obsidian-review.yml`
 
-A PR check for the Obsidian community directory review findings that a
-plugin's own lint setup misses. It needs no ESLint config in the plugin and
-works next to Oxlint and [`obsidian-policy`](https://github.com/chhoumann/obsidian-policy),
-whose syntax-only rules cannot see types, manifests or CSS. One job, named
-`Review`:
+A PR check that runs the Obsidian community directory review on a plugin
+repository. It needs no ESLint config in the plugin and works next to Oxlint and
+[`obsidian-policy`](https://github.com/chhoumann/obsidian-policy), whose
+syntax-only rules cannot see types, manifests or CSS. One job, named `Review`:
 
 | Check | Errors (fail the job) | Warnings (annotations only) |
 | --- | --- | --- |
-| Type-aware [`eslint-plugin-obsidianmd`](https://github.com/obsidianmd/eslint-plugin) 0.6.0 rules | `no-unsupported-api`, `no-plugin-as-component`, `no-static-styles-assignment` | `no-misused-promises`, `prefer-create-el` |
+| Type-aware ESLint with [`eslint-plugin-obsidianmd`](https://github.com/obsidianmd/eslint-plugin) 0.6.0 | The directory's blocking rules, for example `no-unsanitized/property` (`innerHTML`), `no-eval`, `no-unsupported-api`, `no-static-styles-assignment` and undescribed `eslint-disable` comments | The rest of the plugin's recommended config, and source files that could not be analyzed |
 | `manifest.json`, `versions.json` and root license | For example a blank `description`, invalid semver, "Obsidian" or "plugin" in the name, a non-HTTPS URL, no root `LICENSE` | For example description style, unknown or missing recommended fields, a banned word in the ID |
-| Stylelint profile on shipped CSS | External `url()` | `:has()`, features Obsidian's Electron lacks at `minAppVersion`, `!important`, named colors, unknown selectors and units |
+| Stylelint | External `url()` | `:has()`, features Obsidian's Electron lacks at `minAppVersion`, `!important`, named colors, unknown selectors and units |
 
-The rules, messages and Stylelint profile are those of the directory's
+**The whole repository is reviewed,** as the directory does, not just the
+plugin's sources: an `innerHTML` assignment in `website/` gets a plugin
+rejected. Only the directory's own ignore list
+([`sources.mjs`](./review-toolkit/sources.mjs)) is skipped, which includes tests,
+`docs/`, `scripts/`, `dist/`, `*.mjs` and `vite*`. There is no input to narrow
+the scope.
+
+The rules, severities, ignore list and Stylelint profile are those of the directory's
 [`obsidianmd/obsidian-workflows`](https://github.com/obsidianmd/obsidian-workflows)
 action, with the newer rule versions that catch unquoted `setCssStyles` keys and
 event overloads such as `property-menu`. A banned word in the plugin ID is a
@@ -149,17 +155,15 @@ warning because listed plugins keep their IDs. README checks are not included.
 | `package-manager` | string | `pnpm` | `pnpm` or `npm`, for the plugin's frozen-lockfile install. |
 | `node-version` | string | `"24"` | Passed to `actions/setup-node`. |
 | `working-directory` | string | `.` | Plugin root, with `manifest.json`, `tsconfig.json` and the lockfile. |
-| `source-globs` | string | `src/**/*.{ts,tsx}` | TypeScript sources, one glob per line. Test files are skipped. |
-| `css-files` | string | `styles.css` | Shipped CSS files, one per line. Missing files are skipped. |
 
 Outputs `errors` and `warnings` give the counts. Every finding prints as
 `file:line  severity  rule  message` and as a GitHub annotation.
 
 The plugin's dependencies are installed only for their type declarations,
 including the `obsidian` package that `no-unsupported-api` reads API history
-from; the job fails if it is missing. Every source file must belong to the
-plugin's `tsconfig.json`, or the job reports it as unanalyzable. The review
-toolkit (`review-toolkit/`) comes from the reusable workflow's own commit and
+from; the job fails if it is missing. A source file that belongs to no
+`tsconfig.json` cannot be analyzed, here or by the directory, and gets a warning.
+The review toolkit (`review-toolkit/`) comes from the reusable workflow's own commit and
 installs from its own lockfile in `$RUNNER_TEMP`, ignoring the caller's pnpm
 config. It loads no ESLint or Stylelint config from the plugin and writes
 nothing into the plugin's checkout or `node_modules`. One pnpm store cache
@@ -509,7 +513,6 @@ immutable semver tag for that comment and for Dependabot to compare against.
    the `e2e` job from the same stub and move the suite's commands into
    `e2e-command`.
 3. Add the [`obsidian-review.yml` caller stub](./templates/caller-workflows/obsidian-review.yml).
-   Set `css-files` to the source stylesheet if `styles.css` is a build output.
 4. Replace `codeql.yml`, `dependency-review.yml`, and `pr-title.yml` with their
    caller stubs. Keep the CodeQL `schedule:` cron and the PR-title
    `pull_request_target` trigger.
