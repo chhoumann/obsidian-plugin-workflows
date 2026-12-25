@@ -44,8 +44,10 @@ jobs:
               uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
               with:
                   node-version: ${{ matrix.node }}
-                  check-latest: true
                   cache: pnpm
+                  cache-dependency-path: |
+                      pnpm-lock.yaml
+                      review-toolkit/pnpm-lock.yaml
 
             - name: Install
               run: |
@@ -170,19 +172,20 @@ jobs:
 
             # actionlint 1.7.12 predates the job.workflow_* contexts the release
             # workflows read, so it reports them as undefined.
-            - name: actionlint
+            - name: Run actionlint and zizmor in parallel
+              env:
+                  GH_TOKEN: ${{ github.token }}
               run: |
                   docker run --rm -v "$PWD:/repo:ro" -w /repo \
                     rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 \
                     -color \
                     -ignore 'property "workflow_(file_path|repository|sha)" is not defined' \
-                    .github/workflows/*.yml templates/caller-workflows/*.yml
-
-            - name: zizmor
-              env:
-                  GH_TOKEN: ${{ github.token }}
-              run: |
+                    .github/workflows/*.yml templates/caller-workflows/*.yml &
+                  actionlint_pid=$!
+                  status=0
                   docker run --rm -e GH_TOKEN -v "$PWD:/repo:ro" -w /repo \
                     ghcr.io/zizmorcore/zizmor:1.33.1@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516 \
                     --persona=regular \
-                    .github templates/dependabot.yml templates/caller-workflows/*.yml
+                    .github templates/dependabot.yml templates/caller-workflows/*.yml || status=$?
+                  wait "$actionlint_pid" || status=$?
+                  exit "$status"

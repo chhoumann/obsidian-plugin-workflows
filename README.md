@@ -94,8 +94,9 @@ Example caller: [`templates/caller-workflows/ci.yml`](./templates/caller-workflo
 
 Desktop E2E against pinned Obsidian builds, one job per version, named
 `E2E (Obsidian <version>)`. Each job installs dependencies (frozen lockfile),
-downloads `obsidian-<version>.tar.gz` from `obsidianmd/obsidian-releases`,
-checks its SHA-256 against the pin, installs Xvfb, and runs `e2e-command`.
+restores `obsidian-<version>.tar.gz` from cache or downloads it from
+`obsidianmd/obsidian-releases`, and verifies the pinned SHA-256 before every
+extraction. It installs Xvfb and xauth only when missing, then runs `e2e-command`.
 
 | Input | Type | Default | Purpose |
 | --- | --- | --- | --- |

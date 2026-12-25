@@ -55,6 +55,10 @@ on:
 permissions:
     contents: read
 
+concurrency:
+    group: reusable-obsidian-review-${{ github.workflow }}-${{ github.ref }}-${{ inputs.working-directory }}
+    cancel-in-progress: true
+
 jobs:
     review:
         name: Review
@@ -99,7 +103,6 @@ jobs:
               uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
               with:
                   node-version: ${{ inputs.node-version }}
-                  check-latest: true
                   cache: ${{ inputs.package-manager == 'npm' && 'npm' || '' }}
                   cache-dependency-path: ${{ inputs.working-directory }}/package-lock.json
             - name: Install review toolkit
