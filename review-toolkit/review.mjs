@@ -178,12 +178,14 @@ export async function runReview(args, base = process.cwd()) {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
+	// Set the exit code and let Node exit on its own: process.exit() drops the
+	// output a pipe has not taken yet.
 	try {
 		const { status, stdout } = await runReview(process.argv.slice(2));
 		console.log(stdout);
-		process.exit(status);
+		process.exitCode = status;
 	} catch (error) {
 		console.error(error instanceof SetupError ? `Obsidian review could not run: ${error.message}` : error);
-		process.exit(2);
+		process.exitCode = 2;
 	}
 }
