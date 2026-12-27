@@ -346,6 +346,51 @@ export default class ReviewFixture extends Plugin {
 	});
 });
 
+describe("output larger than a pipe holds", () => {
+	// A Linux pipe holds 64 KiB. Node tries a write twice before it waits for
+	// the reader, so a fast reader gets at most two pipefuls without waiting.
+	const WRITTEN_WITHOUT_WAITING = 2 * 64 * 1024;
+
+	/** Runs the review CLI with stdout and stderr on one shell pipe, as in `review.mjs 2>&1 | cat`. */
+	function reviewThroughPipe(root, ...args) {
+		const result = spawnSync(
+			"bash",
+			["-c", '"$@" 2>&1 | cat; exit "${PIPESTATUS[0]}"', "bash", process.execPath, path.join(toolkit, "review.mjs"), "--root", root, ...args],
+			{ cwd: root, encoding: "utf8", env: { ...process.env, GITHUB_ACTIONS: "" } },
+		);
+		assert.ifError(result.error);
+		return { status: result.status, output: result.stdout, lines: result.stdout.trimEnd().split("\n") };
+	}
+
+	function assertDelivered({ output, lines }, lastLine) {
+		assert.equal(lines.at(-1), lastLine, `the output was cut off after ${Buffer.byteLength(output)} bytes`);
+		assert.ok(Buffer.byteLength(output) > WRITTEN_WITHOUT_WAITING, "the output is too small to be cut off");
+	}
+
+	it("delivers every warning and the summary of a passing review", (t) => {
+		const result = reviewThroughPipe(plugin(t, { "styles.css": ".a { color: red; }\n".repeat(1000) }));
+		assertDelivered(result, "0 errors, 1000 warnings.");
+		assert.equal(result.lines.filter((line) => /^styles\.css:\d+:\d+ {2}warning {2}color-named {2}/.test(line)).length, 1000);
+		assert.equal(result.status, 0);
+	});
+
+	it("delivers every error and the summary of a failing review", (t) => {
+		const result = reviewThroughPipe(plugin(t, { "styles.css": '.a { background: url("https://example.com/a.png"); }\n'.repeat(500) }));
+		assertDelivered(result, "1000 errors, 0 warnings. Errors fail the community directory review; fix them before submitting.");
+		assert.equal(result.lines.filter((line) => /^styles\.css:\d+:\d+ {2}error {2}function-url-scheme-/.test(line)).length, 1000);
+		assert.equal(result.status, 1);
+	});
+
+	it("delivers the whole error when the review cannot run", (t) => {
+		// The error quotes the path in full and again shortened to 10,000
+		// characters. One Linux argument holds at most 128 KiB.
+		const result = reviewThroughPipe(plugin(t), "--json", "x".repeat(130_000));
+		assertDelivered(result, "}");
+		assert.ok(result.output.includes("code: 'ENAMETOOLONG'"));
+		assert.equal(result.status, 2);
+	});
+});
+
 // The shipped install step, run in a caller checkout whose pnpm pin, workspace
 // file and .npmrc would change an install that picked them up.
 it("installs the review toolkit from its own lockfile, ignoring the caller's pnpm config", (t) => {
