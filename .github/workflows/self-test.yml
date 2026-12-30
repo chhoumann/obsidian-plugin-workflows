@@ -20,6 +20,7 @@ jobs:
     test:
         name: Test (Node ${{ matrix.node }})
         runs-on: ubuntu-latest
+        timeout-minutes: 10
         permissions:
             contents: read
         strategy:
@@ -87,6 +88,7 @@ jobs:
         needs: test
         if: always()
         runs-on: ubuntu-latest
+        timeout-minutes: 5
         permissions: {}
         steps:
             - name: Require every Node version to pass
@@ -137,6 +139,7 @@ jobs:
         name: Obsidian review reports the fixture's warnings
         needs: obsidian-review
         runs-on: ubuntu-latest
+        timeout-minutes: 5
         permissions: {}
         steps:
             - name: Expect 0 errors and 2 warnings
@@ -157,6 +160,7 @@ jobs:
     lint-workflows:
         name: Lint workflows
         runs-on: ubuntu-latest
+        timeout-minutes: 10
         permissions:
             contents: read
         steps:
