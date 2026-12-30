@@ -109,6 +109,7 @@ jobs:
     resolve:
         name: Validate release PR
         runs-on: ubuntu-latest
+        timeout-minutes: 30
         permissions:
             contents: read
             pull-requests: read
@@ -174,6 +175,7 @@ jobs:
         name: Build and verify
         needs: resolve
         runs-on: ubuntu-latest
+        timeout-minutes: 30
         permissions:
             contents: read
         steps:
@@ -415,6 +417,7 @@ jobs:
         name: Register verified release tag
         needs: [resolve, build]
         runs-on: ubuntu-latest
+        timeout-minutes: 30
         permissions:
             contents: write
         steps:
@@ -457,6 +460,7 @@ jobs:
         name: Attest verified assets
         needs: [resolve, build, tag]
         runs-on: ubuntu-latest
+        timeout-minutes: 15
         permissions:
             actions: read
             attestations: write
@@ -526,6 +530,7 @@ jobs:
         name: Publish verified release
         needs: [resolve, build, tag, attest]
         runs-on: ubuntu-latest
+        timeout-minutes: 30
         permissions:
             actions: read
             attestations: read
@@ -611,6 +616,7 @@ jobs:
         name: Send notifications
         needs: [resolve, publish]
         runs-on: ubuntu-latest
+        timeout-minutes: 10
         permissions: {}
         env:
             VERSION: ${{ needs.resolve.outputs.version }}

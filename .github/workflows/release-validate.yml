@@ -68,6 +68,7 @@ jobs:
     validate:
         name: Validate and dispatch release
         runs-on: ubuntu-latest
+        timeout-minutes: 30
         permissions:
             actions: write
             contents: write
