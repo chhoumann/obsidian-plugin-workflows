@@ -114,14 +114,18 @@ jobs:
                 export XDG_RUNTIME_DIR="$HOME"
                 mkdir -p "$HOME"
                 xvfb-run -a "$OBSIDIAN_APP" --no-sandbox > "$RUNNER_TEMP/obsidian.log" 2>&1 &
+                # The app opens its CLI socket before it logs the package it loaded.
+                booted() {
+                    [ -S "$HOME/.obsidian-cli.sock" ] &&
+                        grep -qF "obsidian-$OBSIDIAN_VERSION/resources/obsidian.asar" "$RUNNER_TEMP/obsidian.log"
+                }
                 # Boot takes a few seconds; a minute means it hung.
                 for _ in $(seq 60); do
-                    [ -S "$HOME/.obsidian-cli.sock" ] && break
+                    booted && break
                     sleep 1
                 done
                 cat "$RUNNER_TEMP/obsidian.log"
-                test -S "$HOME/.obsidian-cli.sock"
-                grep -F "obsidian-$OBSIDIAN_VERSION/resources/obsidian.asar" "$RUNNER_TEMP/obsidian.log"
+                booted
                 "$OBSIDIAN_CLI" version
 
     # Reviews the committed fixture plugin through the shipped reusable

@@ -139,3 +139,49 @@ it("rejects a cached Obsidian tarball with the wrong digest before extraction", 
 	assert.match(result.stdout, /obsidian\.tar\.gz: FAILED/);
 	assert.equal(fs.existsSync(path.join(root, "marker")), false);
 });
+
+// Runs the self-test's Obsidian boot script against a stand-in app, with each
+// one-second wait cut to 50 ms.
+function bootObsidian(t, { loads, socket = true }) {
+	const { workflow } = loadWorkflow(".github/workflows/self-test.yml");
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "opw-boot-"));
+	const executable = (name, text) => fs.writeFileSync(path.join(root, name), text, { mode: 0o755 });
+	executable("sleep", '#!/bin/sh\nPATH=/usr/bin:/bin exec sleep 0.05\n');
+	executable("xvfb-run", '#!/bin/sh\nshift\nexec "$@"\n');
+	executable("cli", "#!/bin/sh\necho cli ran\n");
+	// Like the real app, it opens the socket before it logs the package.
+	executable("app", `#!${process.execPath}
+require("node:fs").writeFileSync(${JSON.stringify(path.join(root, "pid"))}, String(process.pid));
+const load = () => setTimeout(() => console.log("Loaded main app package /opt/obsidian-${loads}/resources/obsidian.asar"), 500);
+if (${socket}) require("node:net").createServer().listen(process.env.HOME + "/.obsidian-cli.sock", load);
+else { load(); setInterval(() => {}, 1000); }
+`);
+	t.after(() => {
+		process.kill(Number(fs.readFileSync(path.join(root, "pid"), "utf8")));
+		fs.rmSync(root, { recursive: true, force: true });
+	});
+	return runStep({ name: "Boot Obsidian", run: workflow.jobs["obsidian-e2e"].with["e2e-command"] }, root, {
+		PATH: `${root}:${process.env.PATH}`, RUNNER_TEMP: root, OBSIDIAN_VERSION: "1.2.3",
+		OBSIDIAN_APP: path.join(root, "app"), OBSIDIAN_CLI: path.join(root, "cli"),
+	});
+}
+
+it("waits for Obsidian to log its package after it opens the CLI socket", (t) => {
+	const result = bootObsidian(t, { loads: "1.2.3" });
+	assert.equal(result.status, 0, `boot check failed with log: ${JSON.stringify(result.stdout)}`);
+	assert.match(result.stdout, /cli ran/);
+});
+
+it("fails and prints the log when Obsidian loads another version's package", (t) => {
+	const result = bootObsidian(t, { loads: "1.2.4" });
+	assert.notEqual(result.status, 0);
+	assert.match(result.stdout, /obsidian-1\.2\.4\/resources\/obsidian\.asar/);
+	assert.doesNotMatch(result.stdout, /cli ran/);
+});
+
+it("fails and prints the log when Obsidian never opens its CLI socket", (t) => {
+	const result = bootObsidian(t, { loads: "1.2.3", socket: false });
+	assert.notEqual(result.status, 0);
+	assert.match(result.stdout, /obsidian-1\.2\.3\/resources\/obsidian\.asar/);
+	assert.doesNotMatch(result.stdout, /cli ran/);
+});
